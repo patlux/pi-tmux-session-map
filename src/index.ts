@@ -1,11 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
-import { open, utimes } from "node:fs/promises";
+import { open, readFile, unlink, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { cleanupStaleSessionMappings, cleanupStaleTempFiles, cleanupSupersededStatusFiles, ensureDirectory, writeAtomic, writeAtomicExclusive } from "./domain/atomic-write.ts";
 import { createAsyncQueue } from "./domain/async-queue.ts";
+import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
 import { prefilledEditorText, takeEditorPrefill } from "./domain/editor-prefill.ts";
 import { createThrottledErrorReporter } from "./domain/error-reporter.ts";
 import { publishSessionMapping } from "./domain/mapping-publisher.ts";
@@ -33,6 +34,7 @@ const stateDir = process.env.PI_TMUX_SESSION_MAP_STATE_DIR ?? defaultStateDir();
 const twsConfigDir = process.env.PI_TMUX_SESSION_MAP_TWS_CONFIG_DIR ?? join(homedir(), ".config", "tws");
 const twsStatusDir = process.env.PI_TMUX_SESSION_MAP_TWS_STATUS_DIR ?? join(twsConfigDir, "pi-status");
 const twsTriggerFile = process.env.PI_TMUX_SESSION_MAP_TWS_TRIGGER_FILE ?? join(twsConfigDir, "agent.trigger");
+const twsAnswerDir = process.env.PI_TMUX_SESSION_MAP_TWS_ANSWER_DIR ?? join(twsConfigDir, "pi-answers");
 const tmuxBin = process.env.PI_TMUX_SESSION_MAP_TMUX_BIN ?? "tmux";
 const zellijBin = process.env.PI_TMUX_SESSION_MAP_ZELLIJ_BIN ?? "zellij";
 const muxTimeoutMs = 1000;
@@ -80,6 +82,8 @@ type ArtifactCache = {
   restoreAckStatus: "resumed" | "mismatch" | undefined;
   /** Auto-continue executor state for the status sidecar. */
   continueState: () => ContinueStatus | null;
+  /** The extension dialog waiting for an answer, if any. */
+  dialog: DialogStatus | null;
 };
 
 export function shutdownCauseFor(reason: string, signal: string | null): ShutdownCause {
@@ -209,8 +213,10 @@ export function twsStatusSignature(
   finishedAtMs: number | null,
   sessionId: string,
   evidence: RecoveryEvidence = { runAnchor: null, shutdownCause: null },
+  dialog: DialogStatus | null = null,
 ): string {
   return JSON.stringify([
+    dialog,
     evidence.runAnchor,
     evidence.shutdownCause,
     evidence.continueState ?? null,
@@ -310,9 +316,10 @@ async function writeTwsStatus(
   finishedAtMs: number | null,
   sessionId: string,
   evidence: RecoveryEvidence,
+  dialog: DialogStatus | null,
 ): Promise<void> {
   const payload = buildTwsStatusPayload(info, session, state, updatedAtMs, startedAtMs, finishedAtMs,
-    { sessionId, piPid: process.pid }, evidence);
+    { sessionId, piPid: process.pid }, evidence, dialog);
 
   const directory = statusDirectory(info);
   const fileName = statusFileName(info.paneKey);
@@ -330,6 +337,35 @@ async function cleanupStaleFiles(): Promise<void> {
   await cleanupStaleTempFiles(twsStatusDir, cleanupMaxAgeMs);
   await cleanupStaleTempFiles(zellijStatusDir, cleanupMaxAgeMs);
   await cleanupStaleSessionMappings(stateDir, 30 * cleanupMaxAgeMs);
+}
+
+/** The answer directory next to the pane's status directory. */
+function answerDirectory(info: PaneInfo): string {
+  switch (info.backend) {
+    case "zellij":
+      return process.env.PI_TMUX_SESSION_MAP_ZELLIJ_ANSWER_DIR
+        ?? join(homedir(), ".config", "tws-zellij", "pi-answers");
+    case "tmux":
+    case "mex":
+      return twsAnswerDir;
+  }
+}
+
+/** Read and remove the pane's answer file; null while there is none. */
+export async function takeDialogAnswer(path: string): Promise<DialogAnswer | null> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    return null;
+  }
+  await unlink(path).catch(() => undefined);
+  try {
+    const value = JSON.parse(text) as DialogAnswer;
+    return typeof value?.id === "string" ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 async function applyEventAction(
@@ -421,12 +457,13 @@ async function applyEventAction(
     transition.finishedAtMs,
     sessionId,
     evidence,
+    artifactCache.dialog,
   );
   if (statusSignature === artifactCache.statusSignature) {
     return transition;
   }
 
-  await writeTwsStatus(info, session, transition.state, now, transition.startedAtMs, transition.finishedAtMs, sessionId, evidence);
+  await writeTwsStatus(info, session, transition.state, now, transition.startedAtMs, transition.finishedAtMs, sessionId, evidence, artifactCache.dialog);
   artifactCache.statusSignature = statusSignature;
   return transition;
 }
@@ -455,6 +492,29 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     runAnchor: null,
     restoreAckStatus: undefined,
     continueState: () => executor?.status() ?? null,
+    dialog: null,
+  };
+  // The context of the latest session_start; the dialog bridge outlives a
+  // session replacement because Pi keeps the same ui object.
+  let currentCtx: ExtensionContext | undefined;
+  // Wraps ctx.ui once per ui object (installDialogBridge ignores a second call).
+  const ensureDialogBridge = (ctx: ExtensionContext) => {
+    try {
+      installDialogBridge(ctx.ui, {
+        changed: (dialog) => {
+          artifactCache.dialog = dialog;
+          if (currentCtx) {
+            void enqueue(currentCtx, { mapping: false, status: "refresh" });
+          }
+        },
+        takeAnswer: async () => {
+          const info = artifactCache.paneInfo;
+          return info ? takeDialogAnswer(join(answerDirectory(info), statusFileName(info.paneKey))) : null;
+        },
+      });
+    } catch (error) {
+      errorReporter.report("pi-tmux-session-map: failed to bridge dialogs", error);
+    }
   };
   const signalEvidence = createSignalEvidenceListener();
   let executor: ContinuationExecutor | undefined;
@@ -543,6 +603,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     artifactCache.statusSignature = null;
     artifactCache.pendingRestoreReason = null;
     artifactCache.runAnchor = null;
+    artifactCache.dialog = null;
     runtimeState = createRuntimeState();
     await enqueue(ctx, {
       mapping: true,
@@ -553,6 +614,10 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     });
     if (ownsPane) {
       signalEvidence.install();
+    }
+    currentCtx = ctx;
+    if (ownsPane) {
+      ensureDialogBridge(ctx);
     }
     // Auto-continue executor: only the restored Pi that the restore engine
     // planned (PI_TMUX_CONTINUE_PLAN), once, at its startup.
@@ -609,6 +674,9 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   });
   pi.on("agent_start", async (_event, ctx) => {
     pendingFinalState = "done";
+    if (ownsInteractivePane(paneOwnershipEvidence(ctx.mode, process.stdin.isTTY))) {
+      ensureDialogBridge(ctx);
+    }
     // Read the leaf now: the run's prompt entry is persisted after agent_start.
     const runStartLeafId = ctx.sessionManager.getLeafId() ?? null;
     await enqueue(ctx, { mapping: true, status: "working", refreshPane: true, runStartLeafId });

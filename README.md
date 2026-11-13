@@ -116,6 +116,17 @@ If the recorded session file no longer exists, the wrapper falls back to `pi --c
 
 TWS's command palette ("New Pi with reference") starts a new Pi without waiting for it. It sets the tmux pane option `@pi-editor-prefill` on the new pane, types `pi` there and closes. At `startup`, the interactive pane owner reads that option, clears it and puts its text into the editor, in front of anything typed while Pi was starting. The text is never submitted. The option is one-shot: a later Pi in the same pane starts with an empty editor, and `/new`, `/resume`, fork and reload never read it. A Pi restored by tmux-recovery (`PI_TMUX_RESTORE_TOKEN`) skips the check. If the option cannot be cleared, the text is not used.
 
+### Dialogs answered from TWS
+
+The interactive pane owner wraps the extension dialogs of Pi's shared `ctx.ui` (`select`, `confirm`, `input`, `editor`). While one is open, the status carries it, so TWS can show it away from the terminal (the iOS chat):
+
+```json
+"dialog": {"id": "<uuid>", "kind": "select", "title": "Welches Modell?",
+           "options": ["opus", "sonnet"], "opened_at_ms": 1794000000000}
+```
+
+`confirm` adds `message`, `input` its `placeholder`, `editor` its prefill as `placeholder`. TWS answers by writing `{"id": "<uuid>", "value": …}` or `{"id": "<uuid>", "cancel": true}` atomically to the file of the same name in `~/.config/tws/pi-answers/` (Zellij: `~/.config/tws-zellij/pi-answers/`). The extension polls that file every 250 ms while a dialog is open, removes it, and accepts it only for the newest open dialog with a fitting value: an option of the `select`, a boolean for `confirm`, text for `input`. The terminal dialog then closes through its `signal` and the extension's caller gets TWS's value. An answer typed in the terminal wins in the same way; the dialog leaves the status either way. `editor` takes no signal, so it is published but answered only in the terminal; `custom` UIs are not published.
+
 ## Caveats
 
 - Pane IDs are scoped to one tmux server and may be reused after restart. Schema 3 therefore includes the tmux server PID and consumers require both values before using a live alias.
@@ -162,6 +173,8 @@ Optional environment variables for hardening or local integration:
 - `PI_TMUX_SESSION_MAP_TWS_CONFIG_DIR` — override the tws config directory.
 - `PI_TMUX_SESSION_MAP_TWS_STATUS_DIR` — override only the tws status directory.
 - `PI_TMUX_SESSION_MAP_TWS_TRIGGER_FILE` — override the tws trigger file.
+- `PI_TMUX_SESSION_MAP_TWS_ANSWER_DIR` — override the directory TWS writes dialog answers to.
+- `PI_TMUX_SESSION_MAP_ZELLIJ_ANSWER_DIR` — the same for Zellij.
 - `PI_TMUX_SESSION_MAP_TMUX_BIN` — override the `tmux` binary path.
 - `PI_TMUX_SESSION_MAP_RESTORE_PANE_TIMEOUTS_MS` — comma-separated `tmux display-message` timeouts while a tmux-recovery restore acknowledgement is pending; default `1000,2000,4000,8000,16000`.
 - `PI_TMUX_SESSION_MAP_RECONCILE_INTERVAL_MS` — periodic mapping reconciliation interval; minimum 10 seconds, default 60 seconds, deterministically jittered per pane.

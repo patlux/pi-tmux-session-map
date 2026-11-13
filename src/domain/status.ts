@@ -1,3 +1,4 @@
+import type { DialogStatus } from "./dialog-bridge.ts";
 import type { WorkState } from "./state.ts";
 
 export type PaneInfo = {
@@ -78,6 +79,8 @@ export type TwsStatusPayload = {
   run_anchor: RunAnchor | null;
   shutdown_cause: ShutdownCause | null;
   continue?: ContinueStatus;
+  // Additive: the extension dialog waiting for an answer (TWS can answer it).
+  dialog?: DialogStatus;
 };
 
 export function buildTwsStatusPayload(
@@ -89,6 +92,7 @@ export function buildTwsStatusPayload(
   finishedAtMs: number | null,
   identity: LiveSessionIdentity,
   evidence: RecoveryEvidence = { runAnchor: null, shutdownCause: null },
+  dialog: DialogStatus | null = null,
 ): TwsStatusPayload {
   return {
     schema: 1,
@@ -112,6 +116,7 @@ export function buildTwsStatusPayload(
     run_anchor: evidence.runAnchor,
     shutdown_cause: state === "shutdown" ? evidence.shutdownCause : null,
     ...(evidence.continueState ? { continue: evidence.continueState } : {}),
+    ...(dialog && state !== "shutdown" ? { dialog } : {}),
   };
 }
 
