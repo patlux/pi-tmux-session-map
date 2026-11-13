@@ -37,6 +37,7 @@ const twsStatusDir = process.env.PI_TMUX_SESSION_MAP_TWS_STATUS_DIR ?? join(twsC
 const twsTriggerFile = process.env.PI_TMUX_SESSION_MAP_TWS_TRIGGER_FILE ?? join(twsConfigDir, "agent.trigger");
 const twsAnswerDir = process.env.PI_TMUX_SESSION_MAP_TWS_ANSWER_DIR ?? join(twsConfigDir, "pi-answers");
 const twsLiveDir = process.env.PI_TMUX_SESSION_MAP_TWS_LIVE_DIR ?? join(twsConfigDir, "pi-live");
+const twsCommandsDir = process.env.PI_TMUX_SESSION_MAP_TWS_COMMANDS_DIR ?? join(twsConfigDir, "pi-commands");
 // TWS touches `<live file>.watch` on every chat poll; older means nobody looks.
 const liveWatchTtlMs = 15_000;
 const tmuxBin = process.env.PI_TMUX_SESSION_MAP_TMUX_BIN ?? "tmux";
@@ -367,6 +368,27 @@ function liveDirectory(info: PaneInfo): string {
   }
 }
 
+/** The command list directory next to the pane's status directory. */
+function commandsDirectory(info: PaneInfo): string {
+  switch (info.backend) {
+    case "zellij":
+      return process.env.PI_TMUX_SESSION_MAP_ZELLIJ_COMMANDS_DIR
+        ?? join(homedir(), ".config", "tws-zellij", "pi-commands");
+    case "tmux":
+    case "mex":
+      return twsCommandsDir;
+  }
+}
+
+type CommandInfo = { name: string; description?: string; source: string };
+
+/** The invokable commands for TWS's `/` suggestions: name, description, source. */
+export function commandList(commands: readonly CommandInfo[]): Array<{ name: string; description: string; source: string }> {
+  return commands
+    .filter((c) => typeof c?.name === "string" && c.name !== "")
+    .map((c) => ({ name: c.name, description: (c.description ?? "").slice(0, 200), source: c.source }));
+}
+
 /** Read and remove the pane's answer file; null while there is none. */
 export async function takeDialogAnswer(path: string): Promise<DialogAnswer | null> {
   let text: string;
@@ -548,6 +570,26 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     },
     () => currentCtx?.sessionManager.getSessionId() ?? "",
   );
+  let commandsSignature: string | null = null;
+  // Publish Pi's commands (extensions, templates, skills) for TWS's `/` suggestions.
+  const publishCommands = async () => {
+    const info = artifactCache.paneInfo;
+    if (!ownsPaneNow || !info) {
+      return;
+    }
+    try {
+      const list = commandList(pi.getCommands() as CommandInfo[]);
+      const payload = JSON.stringify({ schema: 1, session_id: currentCtx?.sessionManager.getSessionId() ?? "", commands: list });
+      if (payload === commandsSignature) {
+        return;
+      }
+      await ensureDirectory(commandsDirectory(info));
+      await writeAtomic(join(commandsDirectory(info), statusFileName(info.paneKey)), `${payload}\n`, 0o600);
+      commandsSignature = payload;
+    } catch (error) {
+      errorReporter.report("pi-tmux-session-map: failed to publish commands", error);
+    }
+  };
   // Wraps ctx.ui once per ui object (installDialogBridge ignores a second call).
   const ensureDialogBridge = (ctx: ExtensionContext) => {
     try {
@@ -701,6 +743,8 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       }
     }
     startReconciliation(ctx);
+    // After the queued status write resolved the pane.
+    void queue.enqueue(publishCommands);
     await prefill;
   });
   pi.on("input", (event) => {

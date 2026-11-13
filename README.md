@@ -139,6 +139,10 @@ Pi writes a message to the session file only when it ends. For the time before, 
 
 `text` is the assistant text streamed so far in the current message (at most 8000 characters, cleared when the message ends), `tools` the running tools with the last three non-empty lines of their partial result. It is written at most every 400 ms and only while TWS watches: TWS touches `<live file>.watch` on every chat poll, and without a touch in the last 15 s nothing is written. The file is removed when the run ends.
 
+### Commands for TWS's `/` suggestions
+
+At every `session_start` (also after `/reload`), the interactive pane owner writes `pi.getCommands()` (extension commands, prompt templates, skills) to `~/.config/tws/pi-commands/<same name as the status file>`: `{"schema": 1, "session_id": "…", "commands": [{"name": "skill:tikitaka", "description": "…", "source": "skill"}]}`, descriptions cut to 200 characters. Built-in interactive commands are not part of it; TWS knows them itself.
+
 ## Caveats
 
 - Pane IDs are scoped to one tmux server and may be reused after restart. Schema 3 therefore includes the tmux server PID and consumers require both values before using a live alias.
@@ -189,6 +193,8 @@ Optional environment variables for hardening or local integration:
 - `PI_TMUX_SESSION_MAP_ZELLIJ_ANSWER_DIR` — the same for Zellij.
 - `PI_TMUX_SESSION_MAP_TWS_LIVE_DIR` — override the directory of the live sidecar.
 - `PI_TMUX_SESSION_MAP_ZELLIJ_LIVE_DIR` — the same for Zellij.
+- `PI_TMUX_SESSION_MAP_TWS_COMMANDS_DIR` — override the directory of the command list.
+- `PI_TMUX_SESSION_MAP_ZELLIJ_COMMANDS_DIR` — the same for Zellij.
 - `PI_TMUX_SESSION_MAP_TMUX_BIN` — override the `tmux` binary path.
 - `PI_TMUX_SESSION_MAP_RESTORE_PANE_TIMEOUTS_MS` — comma-separated `tmux display-message` timeouts while a tmux-recovery restore acknowledgement is pending; default `1000,2000,4000,8000,16000`.
 - `PI_TMUX_SESSION_MAP_RECONCILE_INTERVAL_MS` — periodic mapping reconciliation interval; minimum 10 seconds, default 60 seconds, deterministically jittered per pane.
