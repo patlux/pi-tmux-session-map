@@ -127,6 +127,18 @@ The interactive pane owner wraps the extension dialogs of Pi's shared `ctx.ui` (
 
 `confirm` adds `message`, `input` its `placeholder`, `editor` its prefill as `placeholder`. TWS answers by writing `{"id": "<uuid>", "value": …}` or `{"id": "<uuid>", "cancel": true}` atomically to the file of the same name in `~/.config/tws/pi-answers/` (Zellij: `~/.config/tws-zellij/pi-answers/`). The extension polls that file every 250 ms while a dialog is open, removes it, and accepts it only for the newest open dialog with a fitting value: an option of the `select`, a boolean for `confirm`, text for `input`. The terminal dialog then closes through its `signal` and the extension's caller gets TWS's value. An answer typed in the terminal wins in the same way; the dialog leaves the status either way. `editor` takes no signal, so it is published but answered only in the terminal; `custom` UIs are not published.
 
+### Live view of a running turn
+
+Pi writes a message to the session file only when it ends. For the time before, the interactive pane owner keeps a live sidecar next to the status: `~/.config/tws/pi-live/<same name as the status file>` (Zellij: `~/.config/tws-zellij/pi-live/`):
+
+```json
+{"schema": 1, "session_id": "…", "updated_at_ms": 1794000000000,
+ "text": "Ich baue gerade …", "thinking": false,
+ "tools": [{"id": "call_1", "name": "bash", "tail": ["Compiling a", "Compiling b", "Finished"]}]}
+```
+
+`text` is the assistant text streamed so far in the current message (at most 8000 characters, cleared when the message ends), `tools` the running tools with the last three non-empty lines of their partial result. It is written at most every 400 ms and only while TWS watches: TWS touches `<live file>.watch` on every chat poll, and without a touch in the last 15 s nothing is written. The file is removed when the run ends.
+
 ## Caveats
 
 - Pane IDs are scoped to one tmux server and may be reused after restart. Schema 3 therefore includes the tmux server PID and consumers require both values before using a live alias.
@@ -175,6 +187,8 @@ Optional environment variables for hardening or local integration:
 - `PI_TMUX_SESSION_MAP_TWS_TRIGGER_FILE` — override the tws trigger file.
 - `PI_TMUX_SESSION_MAP_TWS_ANSWER_DIR` — override the directory TWS writes dialog answers to.
 - `PI_TMUX_SESSION_MAP_ZELLIJ_ANSWER_DIR` — the same for Zellij.
+- `PI_TMUX_SESSION_MAP_TWS_LIVE_DIR` — override the directory of the live sidecar.
+- `PI_TMUX_SESSION_MAP_ZELLIJ_LIVE_DIR` — the same for Zellij.
 - `PI_TMUX_SESSION_MAP_TMUX_BIN` — override the `tmux` binary path.
 - `PI_TMUX_SESSION_MAP_RESTORE_PANE_TIMEOUTS_MS` — comma-separated `tmux display-message` timeouts while a tmux-recovery restore acknowledgement is pending; default `1000,2000,4000,8000,16000`.
 - `PI_TMUX_SESSION_MAP_RECONCILE_INTERVAL_MS` — periodic mapping reconciliation interval; minimum 10 seconds, default 60 seconds, deterministically jittered per pane.

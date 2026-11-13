@@ -1,12 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
-import { open, readFile, unlink, utimes } from "node:fs/promises";
+import { open, readFile, stat, unlink, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { cleanupStaleSessionMappings, cleanupStaleTempFiles, cleanupSupersededStatusFiles, ensureDirectory, writeAtomic, writeAtomicExclusive } from "./domain/atomic-write.ts";
 import { createAsyncQueue } from "./domain/async-queue.ts";
 import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
+import { LivePublisher } from "./domain/live-publisher.ts";
 import { prefilledEditorText, takeEditorPrefill } from "./domain/editor-prefill.ts";
 import { createThrottledErrorReporter } from "./domain/error-reporter.ts";
 import { publishSessionMapping } from "./domain/mapping-publisher.ts";
@@ -35,6 +36,9 @@ const twsConfigDir = process.env.PI_TMUX_SESSION_MAP_TWS_CONFIG_DIR ?? join(home
 const twsStatusDir = process.env.PI_TMUX_SESSION_MAP_TWS_STATUS_DIR ?? join(twsConfigDir, "pi-status");
 const twsTriggerFile = process.env.PI_TMUX_SESSION_MAP_TWS_TRIGGER_FILE ?? join(twsConfigDir, "agent.trigger");
 const twsAnswerDir = process.env.PI_TMUX_SESSION_MAP_TWS_ANSWER_DIR ?? join(twsConfigDir, "pi-answers");
+const twsLiveDir = process.env.PI_TMUX_SESSION_MAP_TWS_LIVE_DIR ?? join(twsConfigDir, "pi-live");
+// TWS touches `<live file>.watch` on every chat poll; older means nobody looks.
+const liveWatchTtlMs = 15_000;
 const tmuxBin = process.env.PI_TMUX_SESSION_MAP_TMUX_BIN ?? "tmux";
 const zellijBin = process.env.PI_TMUX_SESSION_MAP_ZELLIJ_BIN ?? "zellij";
 const muxTimeoutMs = 1000;
@@ -351,6 +355,18 @@ function answerDirectory(info: PaneInfo): string {
   }
 }
 
+/** The live directory next to the pane's status directory. */
+function liveDirectory(info: PaneInfo): string {
+  switch (info.backend) {
+    case "zellij":
+      return process.env.PI_TMUX_SESSION_MAP_ZELLIJ_LIVE_DIR
+        ?? join(homedir(), ".config", "tws-zellij", "pi-live");
+    case "tmux":
+    case "mex":
+      return twsLiveDir;
+  }
+}
+
 /** Read and remove the pane's answer file; null while there is none. */
 export async function takeDialogAnswer(path: string): Promise<DialogAnswer | null> {
   let text: string;
@@ -497,6 +513,41 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   // The context of the latest session_start; the dialog bridge outlives a
   // session replacement because Pi keeps the same ui object.
   let currentCtx: ExtensionContext | undefined;
+  let ownsPaneNow = false;
+  const livePath = () => {
+    const info = artifactCache.paneInfo;
+    return info ? join(liveDirectory(info), statusFileName(info.paneKey)) : null;
+  };
+  const live = new LivePublisher(
+    {
+      watched: async () => {
+        const path = livePath();
+        if (!ownsPaneNow || path === null) {
+          return false;
+        }
+        try {
+          return Date.now() - (await stat(`${path}.watch`)).mtimeMs < liveWatchTtlMs;
+        } catch {
+          return false;
+        }
+      },
+      write: async (payload) => {
+        const path = livePath();
+        if (path === null) {
+          return;
+        }
+        await ensureDirectory(liveDirectory(artifactCache.paneInfo!));
+        await writeAtomic(path, `${JSON.stringify(payload)}\n`, 0o600);
+      },
+      clear: async () => {
+        const path = livePath();
+        if (path !== null) {
+          await unlink(path).catch(() => undefined);
+        }
+      },
+    },
+    () => currentCtx?.sessionManager.getSessionId() ?? "",
+  );
   // Wraps ctx.ui once per ui object (installDialogBridge ignores a second call).
   const ensureDialogBridge = (ctx: ExtensionContext) => {
     try {
@@ -616,6 +667,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       signalEvidence.install();
     }
     currentCtx = ctx;
+    ownsPaneNow = ownsPane;
     if (ownsPane) {
       ensureDialogBridge(ctx);
     }
@@ -665,6 +717,28 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   onUiPrompt("ui_prompt_end", () => {
     executor?.notePrompt(false);
   });
+  // Live view of a running turn for TWS; cheap no-ops while nobody watches.
+  pi.on("message_update", (event) => {
+    if (ownsPaneNow) {
+      live.message(event.message);
+    }
+  });
+  pi.on("message_end", (event) => {
+    if (ownsPaneNow && event.message.role === "assistant") {
+      live.messageEnd();
+    }
+    return undefined;
+  });
+  pi.on("tool_execution_update", (event) => {
+    if (ownsPaneNow) {
+      live.tool(event.toolCallId, event.toolName, event.partialResult);
+    }
+  });
+  pi.on("tool_execution_end", (event) => {
+    if (ownsPaneNow) {
+      live.toolEnd(event.toolCallId);
+    }
+  });
   pi.on("before_agent_start", (event) => {
     executor?.beforeAgentStart(event as never);
     return undefined;
@@ -685,6 +759,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   // provisional until agent_settled confirms that no continuation will run.
   pi.on("agent_end", async (event, ctx) => {
     pendingFinalState = finalWorkStateForMessages(event.messages);
+    await live.end();
     await enqueue(ctx, {
       mapping: true,
       refreshPane: true,
@@ -700,6 +775,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", async (event, ctx) => {
     stopReconciliation();
+    await live.end();
     executor?.shutdown();
     if (event.reason !== "quit") {
       // A replacement instance installs its own listener; a quit keeps it so a
