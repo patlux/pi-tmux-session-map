@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { cleanupStaleSessionMappings, cleanupStaleTempFiles, cleanupSupersededStatusFiles, ensureDirectory, writeAtomic, writeAtomicExclusive } from "./domain/atomic-write.ts";
 import { createAsyncQueue } from "./domain/async-queue.ts";
+import { parseChatAction, sessionView } from "./domain/chat-bridge.ts";
 import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
 import { LivePublisher } from "./domain/live-publisher.ts";
 import { prefilledEditorText, takeEditorPrefill } from "./domain/editor-prefill.ts";
@@ -38,6 +39,7 @@ const twsTriggerFile = process.env.PI_TMUX_SESSION_MAP_TWS_TRIGGER_FILE ?? join(
 const twsAnswerDir = process.env.PI_TMUX_SESSION_MAP_TWS_ANSWER_DIR ?? join(twsConfigDir, "pi-answers");
 const twsLiveDir = process.env.PI_TMUX_SESSION_MAP_TWS_LIVE_DIR ?? join(twsConfigDir, "pi-live");
 const twsCommandsDir = process.env.PI_TMUX_SESSION_MAP_TWS_COMMANDS_DIR ?? join(twsConfigDir, "pi-commands");
+const twsSessionDir = process.env.PI_TMUX_SESSION_MAP_TWS_SESSION_DIR ?? join(twsConfigDir, "pi-session");
 // TWS touches `<live file>.watch` on every chat poll; older means nobody looks.
 const liveWatchTtlMs = 15_000;
 const tmuxBin = process.env.PI_TMUX_SESSION_MAP_TMUX_BIN ?? "tmux";
@@ -380,6 +382,18 @@ function commandsDirectory(info: PaneInfo): string {
   }
 }
 
+/** The session view directory next to the pane's status directory. */
+function sessionDirectory(info: PaneInfo): string {
+  switch (info.backend) {
+    case "zellij":
+      return process.env.PI_TMUX_SESSION_MAP_ZELLIJ_SESSION_DIR
+        ?? join(homedir(), ".config", "tws-zellij", "pi-session");
+    case "tmux":
+    case "mex":
+      return twsSessionDir;
+  }
+}
+
 type CommandInfo = { name: string; description?: string; source: string };
 
 /** The invokable commands for TWS's `/` suggestions: name, description, source. */
@@ -590,6 +604,78 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       errorReporter.report("pi-tmux-session-map: failed to publish commands", error);
     }
   };
+  let sessionSignature: string | null = null;
+  // Publish model, thinking level, context and the models to switch to for
+  // TWS's session info and model picker.
+  const publishSession = async (ctx: ExtensionContext) => {
+    const info = artifactCache.paneInfo;
+    if (!ownsPaneNow || !info) {
+      return;
+    }
+    try {
+      const view = sessionView({
+        sessionId: ctx.sessionManager.getSessionId(),
+        model: ctx.model,
+        thinking: pi.getThinkingLevel?.(),
+        usage: ctx.getContextUsage?.(),
+        // Pi 1.5 and newer; older Pi offers every available model.
+        scoped: (ctx as { scopedModels?: readonly { model: { provider?: string; id?: string } }[] }).scopedModels ?? [],
+        available: ctx.modelRegistry?.getAvailable?.() ?? [],
+      });
+      const payload = JSON.stringify(view);
+      if (payload === sessionSignature) {
+        return;
+      }
+      await ensureDirectory(sessionDirectory(info));
+      await writeAtomic(join(sessionDirectory(info), statusFileName(info.paneKey)), `${payload}\n`, 0o600);
+      sessionSignature = payload;
+    } catch (error) {
+      errorReporter.report("pi-tmux-session-map: failed to publish the session", error);
+    }
+  };
+  // Commands the TWS chat types while Pi is idle; each takes one JSON object.
+  pi.registerCommand("tws-tree", {
+    description: "TWS: an einem früheren Punkt weitermachen (JSON)",
+    handler: async (args, ctx) => {
+      const action = parseChatAction(args, "navigate");
+      if (action instanceof Error || action.kind !== "navigate") {
+        ctx.ui.notify(`tws-tree: ${action instanceof Error ? action.message : "invalid"}`, "error");
+        return;
+      }
+      await ctx.waitForIdle();
+      const result = await ctx.navigateTree(action.entry, {
+        summarize: action.summarize === true,
+        customInstructions: action.instructions,
+        label: action.label,
+      });
+      if (!result.cancelled && action.prompt !== undefined) {
+        pi.sendUserMessage(action.prompt);
+      }
+    },
+  });
+  pi.registerCommand("tws-fork", {
+    description: "TWS: neue Session ab einem Eintrag (JSON)",
+    handler: async (args, ctx) => {
+      const action = parseChatAction(args, "fork");
+      if (action instanceof Error || action.kind !== "fork") {
+        ctx.ui.notify(`tws-fork: ${action instanceof Error ? action.message : "invalid"}`, "error");
+        return;
+      }
+      await ctx.waitForIdle();
+      await ctx.fork(action.entry, { position: action.at === true ? "at" : "before" });
+    },
+  });
+  pi.registerCommand("tws-label", {
+    description: "TWS: Lesezeichen setzen oder entfernen (JSON)",
+    handler: async (args, ctx) => {
+      const action = parseChatAction(args, "label");
+      if (action instanceof Error || action.kind !== "label") {
+        ctx.ui.notify(`tws-label: ${action instanceof Error ? action.message : "invalid"}`, "error");
+        return;
+      }
+      pi.setLabel(action.entry, action.label);
+    },
+  });
   // Wraps ctx.ui once per ui object (installDialogBridge ignores a second call).
   const ensureDialogBridge = (ctx: ExtensionContext) => {
     try {
@@ -745,6 +831,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     startReconciliation(ctx);
     // After the queued status write resolved the pane.
     void queue.enqueue(publishCommands);
+    void queue.enqueue(() => publishSession(ctx));
     await prefill;
   });
   pi.on("input", (event) => {
@@ -816,7 +903,15 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => {
     executor?.agentSettled(pendingFinalState);
     await enqueue(ctx, { mapping: true, status: pendingFinalState });
+    void queue.enqueue(() => publishSession(ctx));
   });
+  // Model and thinking level changes from the terminal or from TWS.
+  const onSessionChange = pi.on as unknown as (event: string, handler: (event: unknown, ctx: ExtensionContext) => void) => void;
+  for (const event of ["model_select", "thinking_level_select"]) {
+    onSessionChange(event, (_event, ctx) => {
+      void queue.enqueue(() => publishSession(ctx));
+    });
+  }
   pi.on("session_shutdown", async (event, ctx) => {
     stopReconciliation();
     await live.end();

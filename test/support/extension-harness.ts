@@ -85,6 +85,8 @@ printf '${paneKey}\\t${session}\\t${window}\\t${pane}\\t4242\\n'
       module.default({
         on: (name: string, handler: Handler) => { handlers[name] = handler; },
         sendMessage: (message: Record<string, unknown>, options?: Record<string, unknown>) => { sent.push({ message, options }); },
+        registerCommand: () => undefined,
+        getThinkingLevel: () => "off",
       } as never);
       return handlers;
     },

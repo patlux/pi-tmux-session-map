@@ -143,6 +143,18 @@ Pi writes a message to the session file only when it ends. For the time before, 
 
 At every `session_start` (also after `/reload`), the interactive pane owner writes `pi.getCommands()` (extension commands, prompt templates, skills) to `~/.config/tws/pi-commands/<same name as the status file>`: `{"schema": 1, "session_id": "…", "commands": [{"name": "skill:tikitaka", "description": "…", "source": "skill"}]}`, descriptions cut to 200 characters. Built-in interactive commands are not part of it; TWS knows them itself.
 
+### Session view and chat commands for TWS
+
+The interactive pane owner also writes `~/.config/tws/pi-session/<same name as the status file>` (Zellij: `~/.config/tws-zellij/pi-session/`) at `session_start`, after every settled run and on model or thinking level changes: `{"schema": 1, "session_id": "…", "model": "anthropic/claude-opus-4-5", "thinking": "high", "context_tokens": 124000, "context_window": 200000, "models": [{"id": "openai/gpt-5.1", "name": "…", "context_window": 400000, "reasoning": true, "scoped": true}]}`. Scoped models (`/scoped-models`) come first, at most 80 models. TWS shows it as the session info and the model picker of its chat.
+
+Three commands let the TWS chat do what Pi's `/tree`, `/fork` and labels do. TWS types them into the editor while Pi is idle; each takes one JSON object on its line:
+
+- `/tws-tree {"kind":"navigate","entry":"<id>","summarize":true,"instructions":"…","label":"…","prompt":"…"}` runs `ctx.navigateTree` and then sends `prompt`, if given, as the first message of the new branch.
+- `/tws-fork {"kind":"fork","entry":"<id>","at":false}` runs `ctx.fork` before the user message `entry`, or through `entry` with `"at": true` (like `/clone`).
+- `/tws-label {"kind":"label","entry":"<id>","label":"…"}` sets the label of `entry`; without `label` it clears it.
+
+A malformed argument only shows an error notification; nothing changes.
+
 ## Caveats
 
 - Pane IDs are scoped to one tmux server and may be reused after restart. Schema 3 therefore includes the tmux server PID and consumers require both values before using a live alias.
