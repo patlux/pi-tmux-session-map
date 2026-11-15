@@ -648,8 +648,15 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
         customInstructions: action.instructions,
         label: action.label,
       });
-      if (!result.cancelled && action.prompt !== undefined) {
+      if (result.cancelled) {
+        return;
+      }
+      if (action.prompt !== undefined) {
         pi.sendUserMessage(action.prompt);
+      } else if (!action.summarize && action.label === undefined) {
+        // Nothing else is written after a plain move: a marker below the
+        // target makes it the file's last entry, so TWS reads the new branch.
+        pi.appendEntry("tws-navigate", { entry: action.entry });
       }
     },
   });
