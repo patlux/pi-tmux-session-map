@@ -56,6 +56,7 @@ printf '${paneKey}\\t${session}\\t${window}\\t${pane}\\t4242\\n'
     PI_TMUX_SESSION_MAP_TMUX_BIN: fakeTmux,
     PI_TMUX_SESSION_MAP_STATE_DIR: join(root, "state"),
     PI_TMUX_SESSION_MAP_TWS_CONFIG_DIR: join(root, "tws"),
+    PI_TMUX_SESSION_MAP_ZELLIJ_STATUS_DIR: join(root, "zellij-status"),
     PI_TMUX_SESSION_MAP_RECONCILE_INTERVAL_MS: "3600000",
     PI_TMUX_SESSION_MAP_RESTORE_PANE_TIMEOUTS_MS: "300,300,600",
   });
@@ -86,6 +87,7 @@ printf '${paneKey}\\t${session}\\t${window}\\t${pane}\\t4242\\n'
         on: (name: string, handler: Handler) => { handlers[name] = handler; },
         sendMessage: (message: Record<string, unknown>, options?: Record<string, unknown>) => { sent.push({ message, options }); },
         registerCommand: () => undefined,
+        getCommands: () => [],
         getThinkingLevel: () => "off",
       } as never);
       return handlers;

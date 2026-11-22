@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
-import { open, readFile, stat, unlink, utimes } from "node:fs/promises";
+import { open, readFile, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -56,6 +56,8 @@ const restorePaneInfoTimeoutsMs = (process.env.PI_TMUX_SESSION_MAP_RESTORE_PANE_
   .map((value) => Number.parseInt(value, 10))
   .filter((value) => Number.isFinite(value) && value > 0);
 const cleanupMaxAgeMs = 24 * 60 * 60 * 1000;
+const cleanupWindowMs = 60 * 60 * 1000;
+const cleanupDelayMs = 1000;
 const reconcileIntervalMs = Math.max(
   10_000,
   Number.parseInt(process.env.PI_TMUX_SESSION_MAP_RECONCILE_INTERVAL_MS ?? "60000", 10) || 60_000,
@@ -67,7 +69,6 @@ type StatusAction = WorkState | "refresh" | null;
 type EventAction = {
   mapping: boolean;
   status: StatusAction;
-  cleanup?: boolean;
   restoreReason?: string;
   refreshPane?: boolean;
   /** Leaf captured synchronously at agent_start, before the prompt is persisted. */
@@ -338,6 +339,17 @@ async function writeTwsStatus(
 }
 
 async function cleanupStaleFiles(): Promise<void> {
+  await ensureDirectory(stateDir);
+  // One process per time window, including when TWS restores many panes at
+  // once. Expired claims are swept with the other temporary files below.
+  const window = Math.floor(Date.now() / cleanupWindowMs);
+  const claim = join(stateDir, `.maintenance.tmp-${window}`);
+  try {
+    await writeFile(claim, "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") return;
+    throw error;
+  }
   const zellijStatusDir = process.env.PI_TMUX_SESSION_MAP_ZELLIJ_STATUS_DIR
     ?? join(homedir(), ".config", "tws-zellij", "pi-status");
   await cleanupStaleTempFiles(stateDir, cleanupMaxAgeMs);
@@ -708,9 +720,6 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   const enqueue = async (ctx: ExtensionContext, action: EventAction) => {
     await queue.enqueue(async () => {
       try {
-        if (action.cleanup === true) {
-          await cleanupStaleFiles();
-        }
         runtimeState = await applyEventAction(ctx, action, runtimeState, artifactCache);
       } catch (error) {
         errorReporter.report("pi-tmux-session-map: failed to update sidecars", error);
@@ -794,7 +803,6 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     await enqueue(ctx, {
       mapping: true,
       status: "idle",
-      cleanup: true,
       restoreReason: event.reason,
       refreshPane: true,
     });
@@ -840,6 +848,15 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     void queue.enqueue(publishCommands);
     void queue.enqueue(() => publishSession(ctx));
     await prefill;
+    if (ownsPane && event.reason === "startup" && artifactCache.paneInfo) {
+      // Maintenance must not delay startup, restore acknowledgement or the
+      // sidecar queue while many panes are opening or receiving input.
+      setTimeout(() => {
+        cleanupStaleFiles().catch((error: unknown) => {
+          errorReporter.report("pi-tmux-session-map: failed to clean up stale sidecars", error);
+        });
+      }, cleanupDelayMs).unref();
+    }
   });
   pi.on("input", (event) => {
     if (event.source !== "extension") {
