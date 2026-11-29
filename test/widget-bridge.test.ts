@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { extractWidgetLine, installWidgetBridge } from "../src/domain/widget-bridge.ts";
+import { extractWidgetLine, installUiBridge, installWidgetBridge, type LiveStatus } from "../src/domain/widget-bridge.ts";
 
 test("extractWidgetLine strips ANSI codes and returns the first non-empty line", () => {
   assert.equal(extractWidgetLine(["", "\x1b[33mZiel: Chat-Parität\x1b[0m", "zweite Zeile"]), "Ziel: Chat-Parität");
@@ -32,4 +32,84 @@ test("installWidgetBridge mirrors widgets by priority, forwards calls and wraps 
     "Aufgabe: Diffs verbessern",
     null,
   ]);
+});
+
+test("installUiBridge mirrors component-factory widgets without double instantiation, setStatus and notify", () => {
+  let factoryCalls = 0;
+  let widgetChanged = 0;
+  const statusesLog: LiveStatus[][] = [];
+  const notices: Array<{ level: string; text: string }> = [];
+  let mountedFactory: ((tui: unknown, theme: unknown) => unknown) | undefined;
+
+  const ui = {
+    setWidget(_key: string, content: unknown) {
+      if (typeof content === "function") {
+        mountedFactory = (...args: unknown[]) => content(...args);
+      }
+    },
+    setStatus(_key: string, _text: unknown) {},
+    notify(_msg: string, _level?: string) {},
+  };
+
+  const handle = installUiBridge(ui, () => undefined, {
+    onWidgetsChanged: () => {
+      widgetChanged += 1;
+    },
+    onStatusesChanged: (statuses) => {
+      statusesLog.push(statuses);
+    },
+    onNotice: (level, text) => {
+      notices.push({ level, text });
+    },
+  });
+  assert.equal(handle.installed, true);
+
+  let lines = ["\x1b[1mAntigravity\x1b[0m · 1 background task", " ⠋ task-1  build  0:12"];
+  let disposed = false;
+  ui.setWidget("antigravity-background", () => {
+    factoryCalls += 1;
+    return {
+      render: () => lines,
+      dispose: () => {
+        disposed = true;
+      },
+    };
+  });
+  // Factory must not be invoked by the bridge before Pi mounts it.
+  assert.equal(factoryCalls, 0);
+  assert.equal(handle.hasWidgets(), true);
+  assert.deepEqual(handle.sampleWidgets(), []);
+
+  const component = mountedFactory?.({}, {});
+  assert.equal(factoryCalls, 1);
+  assert.deepEqual(handle.sampleWidgets(), [
+    {
+      key: "antigravity-background",
+      lines: ["Antigravity · 1 background task", "⠋ task-1 build 0:12"],
+    },
+  ]);
+
+  // Dynamic updates inside the live component are picked up on the next sample.
+  lines = ["Antigravity · working on its own", " ⠙ 3 tool calls → read_file"];
+  assert.deepEqual(handle.sampleWidgets(), [
+    {
+      key: "antigravity-background",
+      lines: ["Antigravity · working on its own", "⠙ 3 tool calls → read_file"],
+    },
+  ]);
+
+  if (component && typeof component === "object" && "dispose" in component && typeof component.dispose === "function") {
+    component.dispose();
+  }
+  assert.equal(disposed, true);
+  assert.deepEqual(handle.sampleWidgets(), []);
+
+  ui.setStatus("antigravity-background", "\x1b[33magy ⚙ on its own\x1b[0m");
+  ui.setStatus("precompact", "precompact: ready");
+  ui.setStatus("antigravity-background", undefined);
+  assert.deepEqual(statusesLog.at(-1), [{ key: "precompact", text: "precompact: ready" }]);
+
+  ui.notify("\x1b[33m1 background subagent running\x1b[0m", "warning");
+  assert.deepEqual(notices, [{ level: "warning", text: "1 background subagent running" }]);
+  assert.ok(widgetChanged >= 2);
 });

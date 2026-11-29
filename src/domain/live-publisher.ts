@@ -1,18 +1,29 @@
 /**
- * Live view of a running Pi turn for TWS (the iOS chat, M1): the assistant
- * text while it streams and the last lines of each running tool. Pi persists
- * a message only when it ends; this sidecar covers the time before.
+ * Live view of a running Pi turn or background extension activity for TWS
+ * (the iOS chat): the assistant text while it streams, active thinking tail,
+ * last lines of running tools, queued inputs, mirrored terminal widgets
+ * (including live Component widgets such as Antigravity background activity,
+ * subagents and workflows), footer status badges and recent notifications.
  *
  * Written only while TWS watches the pane: TWS touches `<file>.watch` on
  * every chat poll, and a watch older than `watchTtlMs` stops all writes, so
  * a pane nobody looks at costs nothing beyond one stat per update.
  */
 
+import type { LiveStatus, LiveWidget } from "./widget-bridge.ts";
+
 export type LiveTool = {
   id: string;
   name: string;
   /** Last lines of the partial result, oldest first. */
   tail: string[];
+};
+
+export type LiveNotice = {
+  id: string;
+  level: string;
+  text: string;
+  at_ms: number;
 };
 
 export type LivePayload = {
@@ -32,6 +43,12 @@ export type LivePayload = {
   follow_up?: string[];
   /** Active task/goal widget line mirrored from Pi's UI. */
   task?: string | null;
+  /** Rendered terminal widgets (string[] and Component factories). */
+  widgets?: LiveWidget[];
+  /** Active footer status badges (`ctx.ui.setStatus`). */
+  statuses?: LiveStatus[];
+  /** Recent transient notifications (`ctx.ui.notify`). */
+  notices?: LiveNotice[];
 };
 
 export const TAIL_LINES = 3;
@@ -41,10 +58,35 @@ export const MAX_THINKING_CHARS = 600;
 export const MAX_QUEUE_ITEMS = 6;
 export const MAX_QUEUE_CHARS = 240;
 export const MAX_TASK_CHARS = 160;
+export const MAX_NOTICES = 5;
+export const NOTICE_TTL_MS = 60_000;
+export const BACKGROUND_POLL_MS = 1_500;
+export const KEEPALIVE_MS = 4_000;
 
-const ANSI_ESCAPE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
 type ContentBlock = { type?: string; text?: string; thinking?: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
+}
+
+function toContentBlocks(value: unknown): ContentBlock[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const out: ContentBlock[] = [];
+  for (const item of value) {
+    if (isRecord(item)) {
+      out.push({
+        type: typeof item.type === "string" ? item.type : undefined,
+        text: typeof item.text === "string" ? item.text : undefined,
+        thinking: typeof item.thinking === "string" ? item.thinking : undefined,
+      });
+    }
+  }
+  return out;
+}
 
 function cleanSingleLine(text: string, maxChars: number): string {
   const clean = text.replace(ANSI_ESCAPE, "").replace(/\s+/g, " ").trim();
@@ -60,22 +102,21 @@ export function streamedText(message: unknown): {
   thinking: boolean;
   thinkingText: string | null;
 } {
-  const content = (message as { content?: unknown })?.content;
-  if (!Array.isArray(content)) {
+  if (!isRecord(message) || !Array.isArray(message.content)) {
     return { text: null, thinking: false, thinkingText: null };
   }
-  const blocks = content as ContentBlock[];
+  const blocks = toContentBlocks(message.content);
   const text = blocks
-    .filter((b) => b?.type === "text" && typeof b.text === "string")
-    .map((b) => b.text as string)
+    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text ?? "")
     .join("");
   const last = blocks.at(-1);
   const thinking = last?.type === "thinking";
   let thinkingText: string | null = null;
   if (thinking) {
     const rawThinking = blocks
-      .filter((b) => b?.type === "thinking" && typeof b.thinking === "string")
-      .map((b) => (b.thinking as string).trim())
+      .filter((b) => b.type === "thinking" && typeof b.thinking === "string")
+      .map((b) => (b.thinking ?? "").trim())
       .filter((t) => t !== "")
       .join("\n\n");
     if (rawThinking !== "") {
@@ -94,11 +135,11 @@ export function streamedText(message: unknown): {
 
 /** The last non-empty lines of a partial tool result, each shortened. */
 export function resultTail(partial: unknown, lines = TAIL_LINES): string[] {
-  const content = (partial as { content?: unknown })?.content;
+  const content = isRecord(partial) ? partial.content : undefined;
   const text = Array.isArray(content)
-    ? (content as ContentBlock[])
-        .filter((b) => b?.type === "text" && typeof b.text === "string")
-        .map((b) => b.text as string)
+    ? toContentBlocks(content)
+        .filter((b) => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text ?? "")
         .join("")
     : typeof partial === "string"
       ? partial
@@ -108,7 +149,7 @@ export function resultTail(partial: unknown, lines = TAIL_LINES): string[] {
   return end
     .split(/\r?\n/)
     // Strip terminal escapes; the chat shows plain text.
-    .map((line) => line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trimEnd())
+    .map((line) => line.replace(ANSI_ESCAPE, "").trimEnd())
     .filter((line) => line.trim() !== "")
     .slice(-lines)
     .map((line) => (line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS - 1)}…` : line));
@@ -121,7 +162,7 @@ export type LiveSink = {
   clear: () => Promise<void>;
 };
 
-/** Collects stream events and writes at most every `intervalMs`. */
+/** Collects stream and background UI events and writes at most every `intervalMs`. */
 export class LivePublisher {
   private text: string | null = null;
   private thinking = false;
@@ -130,8 +171,15 @@ export class LivePublisher {
   private steering: string[] = [];
   private followUp: string[] = [];
   private task: string | null = null;
+  private widgetSampler: (() => LiveWidget[]) | null = null;
+  private hasWidgetSource: (() => boolean) | null = null;
+  private statuses: LiveStatus[] = [];
+  private notices: LiveNotice[] = [];
+  private noticeSeq = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private bgTimer: ReturnType<typeof setInterval> | undefined;
   private lastWrite = 0;
+  private lastPayloadSignature: string | null = null;
   private written = false;
 
   private readonly sink: LiveSink;
@@ -239,12 +287,58 @@ export class LivePublisher {
       return;
     }
     this.task = next;
-    if (this.hasActiveContent()) {
+    if (this.hasActiveTurnContent()) {
       this.schedule();
     }
   }
 
-  private hasActiveContent(): boolean {
+  /** Attach the lazy widget sampler (only invoked while TWS watches). */
+  setWidgetSampler(sampler: () => LiveWidget[], hasWidgets?: () => boolean): void {
+    this.widgetSampler = sampler;
+    this.hasWidgetSource = hasWidgets ?? (() => sampler().length > 0);
+    this.syncBackgroundTicker();
+  }
+
+  /** Notify that terminal widgets were added, changed, or cleared. */
+  notifyWidgetsChanged(): void {
+    this.syncBackgroundTicker();
+    this.schedule();
+  }
+
+  /** Mirror active footer status badges (`ctx.ui.setStatus`). */
+  setStatuses(statuses: readonly LiveStatus[]): void {
+    this.statuses = statuses.map((s) => ({ key: s.key, text: s.text }));
+    this.syncBackgroundTicker();
+    this.schedule();
+  }
+
+  /** Record a transient terminal notification (`ctx.ui.notify`). */
+  pushNotice(level: string, text: string): void {
+    const cleaned = cleanSingleLine(text, MAX_LINE_CHARS);
+    if (cleaned === "") {
+      return;
+    }
+    const now = this.now();
+    this.pruneNotices(now);
+    this.noticeSeq += 1;
+    this.notices.push({
+      id: `n-${this.noticeSeq}`,
+      level,
+      text: cleaned,
+      at_ms: now,
+    });
+    if (this.notices.length > MAX_NOTICES) {
+      this.notices.splice(0, this.notices.length - MAX_NOTICES);
+    }
+    this.syncBackgroundTicker();
+    this.schedule();
+  }
+
+  private pruneNotices(now: number): void {
+    this.notices = this.notices.filter((n) => now - n.at_ms <= NOTICE_TTL_MS);
+  }
+
+  private hasActiveTurnContent(): boolean {
     return (
       this.text !== null
       || this.thinking
@@ -254,8 +348,33 @@ export class LivePublisher {
     );
   }
 
-  /** The run ended: remove the sidecar. */
-  async end(): Promise<void> {
+  private hasBackgroundSources(now: number): boolean {
+    this.pruneNotices(now);
+    return (
+      (this.hasWidgetSource !== null && this.hasWidgetSource())
+      || this.statuses.length > 0
+      || this.notices.length > 0
+    );
+  }
+
+  private syncBackgroundTicker(): void {
+    const needTicker = this.hasBackgroundSources(this.now());
+    if (needTicker && this.bgTimer === undefined) {
+      this.bgTimer = setInterval(() => {
+        this.flush(true).catch(() => undefined);
+      }, BACKGROUND_POLL_MS);
+      this.bgTimer.unref?.();
+    } else if (!needTicker && this.bgTimer !== undefined) {
+      clearInterval(this.bgTimer);
+      this.bgTimer = undefined;
+    }
+  }
+
+  /**
+   * An interactive turn ended (`agent_end`): clear turn streaming state, but
+   * keep publishing if background widgets, status badges or fresh notices remain.
+   */
+  async turnEnd(): Promise<void> {
     this.text = null;
     this.thinking = false;
     this.thinkingText = null;
@@ -266,8 +385,37 @@ export class LivePublisher {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.syncBackgroundTicker();
+    if (this.hasBackgroundSources(this.now())) {
+      await this.flush(false);
+    } else if (this.written) {
+      this.written = false;
+      this.lastPayloadSignature = null;
+      await this.sink.clear().catch(() => undefined);
+    }
+  }
+
+  /** The session/run ended completely: stop timers and remove the sidecar. */
+  async end(): Promise<void> {
+    this.text = null;
+    this.thinking = false;
+    this.thinkingText = null;
+    this.tools.clear();
+    this.steering = [];
+    this.followUp = [];
+    this.statuses = [];
+    this.notices = [];
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.bgTimer !== undefined) {
+      clearInterval(this.bgTimer);
+      this.bgTimer = undefined;
+    }
     if (this.written) {
       this.written = false;
+      this.lastPayloadSignature = null;
       await this.sink.clear().catch(() => undefined);
     }
   }
@@ -279,20 +427,26 @@ export class LivePublisher {
     const wait = Math.max(0, this.lastWrite + this.intervalMs - this.now());
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      this.flush().catch(() => undefined);
+      this.flush(false).catch(() => undefined);
     }, wait);
     this.timer.unref?.();
   }
 
-  async flush(): Promise<void> {
-    this.lastWrite = this.now();
+  async flush(fromTicker = false): Promise<void> {
+    const now = this.now();
+    this.pruneNotices(now);
+    this.syncBackgroundTicker();
     try {
       if (!(await this.sink.watched())) {
         return;
       }
-      if (!this.hasActiveContent()) {
+      const widgets = this.widgetSampler ? this.widgetSampler() : [];
+      const hasTurn = this.hasActiveTurnContent();
+      const hasBg = widgets.length > 0 || this.statuses.length > 0 || this.notices.length > 0;
+      if (!hasTurn && !hasBg) {
         if (this.written) {
           this.written = false;
+          this.lastPayloadSignature = null;
           await this.sink.clear();
         }
         return;
@@ -300,7 +454,7 @@ export class LivePublisher {
       const payload: LivePayload = {
         schema: 1,
         session_id: this.sessionId(),
-        updated_at_ms: this.now(),
+        updated_at_ms: now,
         text: this.text,
         thinking: this.thinking,
         tools: [...this.tools.values()],
@@ -317,6 +471,21 @@ export class LivePublisher {
       if (this.task !== null) {
         payload.task = this.task;
       }
+      if (widgets.length > 0) {
+        payload.widgets = widgets;
+      }
+      if (this.statuses.length > 0) {
+        payload.statuses = this.statuses.map((s) => ({ key: s.key, text: s.text }));
+      }
+      if (this.notices.length > 0) {
+        payload.notices = this.notices.map((n) => ({ ...n }));
+      }
+      const signature = JSON.stringify({ ...payload, updated_at_ms: 0 });
+      if (fromTicker && signature === this.lastPayloadSignature && now - this.lastWrite < KEEPALIVE_MS) {
+        return;
+      }
+      this.lastWrite = now;
+      this.lastPayloadSignature = signature;
       await this.sink.write(payload);
       this.written = true;
     } catch {

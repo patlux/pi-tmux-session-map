@@ -110,3 +110,49 @@ test("live payload publishes thinking tail, queued prompts and active task widge
   await live.end();
   assert.equal(s.clears(), 1);
 });
+
+test("live payload keeps mirrored widgets, statuses and fresh notices across turnEnd", async () => {
+  const s = sink();
+  let now = 10_000;
+  const live = new LivePublisher(s.sink, () => "s-bg", 400, () => now);
+  let widgetLines = ["Antigravity · 1 task", "⠋ task-9 · cargo test"];
+  live.setWidgetSampler(
+    () => (widgetLines.length > 0 ? [{ key: "antigravity-background", lines: widgetLines }] : []),
+    () => widgetLines.length > 0,
+  );
+  live.setStatuses([{ key: "antigravity-background", text: "agy ⚙ on its own" }]);
+  live.pushNotice("info", "1 background subagent active");
+  live.message({ content: [{ type: "text", text: "Starte Hintergrundlauf" }] });
+  await live.flush();
+  assert.equal(s.writes.length, 1);
+  assert.deepEqual(s.writes[0]?.widgets, [
+    { key: "antigravity-background", lines: ["Antigravity · 1 task", "⠋ task-9 · cargo test"] },
+  ]);
+  assert.deepEqual(s.writes[0]?.statuses, [{ key: "antigravity-background", text: "agy ⚙ on its own" }]);
+  assert.equal(s.writes[0]?.notices?.length, 1);
+
+  // Interactive turn ends, but background activity continues.
+  now = 11_000;
+  await live.turnEnd();
+  assert.equal(s.clears(), 0);
+  assert.equal(s.writes.at(-1)?.text, null);
+  assert.equal(s.writes.at(-1)?.widgets?.length, 1);
+
+  // Ticker skips duplicate writes before keepalive, writes again on change or keepalive.
+  now = 12_000;
+  await live.flush(true);
+  assert.equal(s.writes.length, 2);
+
+  widgetLines = ["Antigravity · working on its own", "⠙ 2 tool calls"];
+  now = 12_500;
+  await live.flush(true);
+  assert.equal(s.writes.length, 3);
+
+  // Clearing background signals + expiring notices removes the sidecar cleanly.
+  widgetLines = [];
+  live.setStatuses([]);
+  now = 90_000;
+  await live.flush();
+  assert.equal(s.clears(), 1);
+  await live.end();
+});

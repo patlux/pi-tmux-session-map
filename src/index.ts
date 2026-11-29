@@ -9,7 +9,7 @@ import { createAsyncQueue } from "./domain/async-queue.ts";
 import { parseChatAction, sessionView } from "./domain/chat-bridge.ts";
 import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
 import { LivePublisher } from "./domain/live-publisher.ts";
-import { installWidgetBridge } from "./domain/widget-bridge.ts";
+import { installUiBridge } from "./domain/widget-bridge.ts";
 import { prefilledEditorText, takeEditorPrefill } from "./domain/editor-prefill.ts";
 import { createThrottledErrorReporter } from "./domain/error-reporter.ts";
 import { publishSessionMapping } from "./domain/mapping-publisher.ts";
@@ -711,9 +711,26 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
           return info ? takeDialogAnswer(join(answerDirectory(info), statusFileName(info.paneKey))) : null;
         },
       });
-      installWidgetBridge(ctx.ui, (task) => {
-        live.setTask(task);
-      });
+      const uiBridge = installUiBridge(
+        ctx.ui,
+        (task) => {
+          live.setTask(task);
+        },
+        {
+          onWidgetsChanged: () => {
+            live.notifyWidgetsChanged();
+          },
+          onStatusesChanged: (statuses) => {
+            live.setStatuses(statuses);
+          },
+          onNotice: (level, text) => {
+            live.pushNotice(level, text);
+          },
+        },
+      );
+      if (uiBridge.installed) {
+        live.setWidgetSampler(uiBridge.sampleWidgets, uiBridge.hasWidgets);
+      }
     } catch (error) {
       errorReporter.report("pi-tmux-session-map: failed to bridge dialogs", error);
     }
@@ -946,7 +963,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   // provisional until agent_settled confirms that no continuation will run.
   pi.on("agent_end", async (event, ctx) => {
     pendingFinalState = finalWorkStateForMessages(event.messages);
-    await live.end();
+    await live.turnEnd();
     await enqueue(ctx, {
       mapping: true,
       refreshPane: true,
