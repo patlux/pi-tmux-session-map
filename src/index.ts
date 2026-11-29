@@ -9,6 +9,7 @@ import { createAsyncQueue } from "./domain/async-queue.ts";
 import { parseChatAction, sessionView } from "./domain/chat-bridge.ts";
 import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
 import { LivePublisher } from "./domain/live-publisher.ts";
+import { installWidgetBridge } from "./domain/widget-bridge.ts";
 import { prefilledEditorText, takeEditorPrefill } from "./domain/editor-prefill.ts";
 import { createThrottledErrorReporter } from "./domain/error-reporter.ts";
 import { publishSessionMapping } from "./domain/mapping-publisher.ts";
@@ -695,7 +696,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       pi.setLabel(action.entry, action.label);
     },
   });
-  // Wraps ctx.ui once per ui object (installDialogBridge ignores a second call).
+  // Wraps ctx.ui once per ui object (bridges ignore a second call).
   const ensureDialogBridge = (ctx: ExtensionContext) => {
     try {
       installDialogBridge(ctx.ui, {
@@ -709,6 +710,9 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
           const info = artifactCache.paneInfo;
           return info ? takeDialogAnswer(join(answerDirectory(info), statusFileName(info.paneKey))) : null;
         },
+      });
+      installWidgetBridge(ctx.ui, (task) => {
+        live.setTask(task);
       });
     } catch (error) {
       errorReporter.report("pi-tmux-session-map: failed to bridge dialogs", error);
@@ -858,9 +862,12 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       }, cleanupDelayMs).unref();
     }
   });
-  pi.on("input", (event) => {
+  pi.on("input", (event, ctx) => {
     if (event.source !== "extension") {
       executor?.noteUserActivity();
+      if (ownsPaneNow && !ctx.isIdle() && typeof event.text === "string" && event.text.trim() !== "") {
+        live.enqueueInput("steer", event.text);
+      }
     }
     return undefined;
   });
@@ -879,10 +886,35 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     }
   });
   pi.on("message_end", (event) => {
-    if (ownsPaneNow && event.message.role === "assistant") {
+    if (!ownsPaneNow) {
+      return undefined;
+    }
+    if (event.message.role === "assistant") {
       live.messageEnd();
+    } else if (event.message.role === "user") {
+      const content = event.message.content;
+      const text = typeof content === "string"
+        ? content
+        : Array.isArray(content)
+          ? content
+              .filter((part): part is { type: "text"; text: string } => part?.type === "text" && typeof part.text === "string")
+              .map((part) => part.text)
+              .join("\n")
+          : "";
+      if (text !== "") {
+        live.consumeQueued(text);
+      }
     }
     return undefined;
+  });
+  pi.on("turn_end", (_event, ctx) => {
+    if (!ownsPaneNow) {
+      return;
+    }
+    if (!ctx.hasPendingMessages()) {
+      live.clearQueue();
+    }
+    queue.enqueue(() => publishSession(ctx)).catch(() => undefined);
   });
   pi.on("tool_execution_update", (event) => {
     if (ownsPaneNow) {

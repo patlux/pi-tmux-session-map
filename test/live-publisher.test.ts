@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { LivePublisher, MAX_LINE_CHARS, resultTail, streamedText, type LivePayload } from "../src/domain/live-publisher.ts";
+import { LivePublisher, MAX_LINE_CHARS, MAX_THINKING_CHARS, resultTail, streamedText, type LivePayload } from "../src/domain/live-publisher.ts";
 
-test("streamedText joins text blocks and notices a thinking block at the end", () => {
+test("streamedText joins text blocks, notices thinking at the end, and extracts thinking tail", () => {
   assert.deepEqual(
     streamedText({ content: [{ type: "thinking", thinking: "…" }, { type: "text", text: "Hallo " }, { type: "text", text: "Welt" }] }),
-    { text: "Hallo Welt", thinking: false },
+    { text: "Hallo Welt", thinking: false, thinkingText: null },
   );
-  assert.deepEqual(streamedText({ content: [{ type: "thinking", thinking: "hm" }] }), { text: null, thinking: true });
-  assert.deepEqual(streamedText(undefined), { text: null, thinking: false });
+  assert.deepEqual(
+    streamedText({ content: [{ type: "thinking", thinking: "Prüfe zuerst chat.rs" }] }),
+    { text: null, thinking: true, thinkingText: "Prüfe zuerst chat.rs" },
+  );
+  const longThinking = streamedText({ content: [{ type: "thinking", thinking: "a".repeat(MAX_THINKING_CHARS + 50) }] });
+  assert.equal(longThinking.thinking, true);
+  assert.equal(longThinking.thinkingText?.length, MAX_THINKING_CHARS);
+  assert.ok(longThinking.thinkingText?.startsWith("…"));
+  assert.deepEqual(streamedText(undefined), { text: null, thinking: false, thinkingText: null });
 });
 
 test("resultTail keeps the last three non-empty lines without escapes", () => {
@@ -71,4 +78,35 @@ test("nothing is written while TWS does not watch", async () => {
   await live.end();
   assert.equal(s.writes.length, 0);
   assert.equal(s.clears(), 0);
+});
+
+test("live payload publishes thinking tail, queued prompts and active task widget", async () => {
+  const s = sink();
+  let now = 5000;
+  const live = new LivePublisher(s.sink, () => "s-2", 400, () => now);
+  live.setTask("TWS Mobile Chat-Parität");
+  live.message({ content: [{ type: "thinking", thinking: "Diff-Ansicht mit Wort-Markierung bauen." }] });
+  live.enqueueInput("steer", "Nimm auch agy_edit mit");
+  live.enqueueInput("follow_up", "Danach iOS testen");
+  await live.flush();
+  assert.equal(s.writes.length, 1);
+  assert.deepEqual(s.writes[0], {
+    schema: 1,
+    session_id: "s-2",
+    updated_at_ms: 5000,
+    text: null,
+    thinking: true,
+    thinking_text: "Diff-Ansicht mit Wort-Markierung bauen.",
+    tools: [],
+    steering: ["Nimm auch agy_edit mit"],
+    follow_up: ["Danach iOS testen"],
+    task: "TWS Mobile Chat-Parität",
+  });
+  live.consumeQueued("Nimm auch agy_edit mit");
+  now = 5500;
+  await live.flush();
+  assert.equal(s.writes[1]?.steering, undefined);
+  assert.deepEqual(s.writes[1]?.follow_up, ["Danach iOS testen"]);
+  await live.end();
+  assert.equal(s.clears(), 1);
 });
