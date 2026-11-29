@@ -74,6 +74,65 @@ function widgetPriority(key: string): number {
   return 2;
 }
 
+const ACTIVE_BACKGROUND_GLYPHS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⏳", "⚙"] as const;
+const ACTIVE_BACKGROUND_NEEDLES = [
+  "on its own",
+  "working",
+  "running",
+  "in progress",
+  "background task",
+  "subagent",
+  "swarm worker",
+  "selbstständig",
+  "eigenständig",
+  "läuft",
+  "arbeitet",
+] as const;
+
+function looksActiveBackgroundText(text: string): boolean {
+  for (const glyph of ACTIVE_BACKGROUND_GLYPHS) {
+    if (text.includes(glyph)) {
+      return true;
+    }
+  }
+  const lower = text.toLowerCase();
+  for (const needle of ACTIVE_BACKGROUND_NEEDLES) {
+    if (lower.includes(needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when mirrored widgets or status badges indicate ongoing background work
+ * (e.g. Antigravity autonomous turns, background tasks, subagents, workflows)
+ * while Pi's interactive turn is idle/done.
+ */
+export function hasActiveBackgroundActivity(
+  widgets: readonly LiveWidget[],
+  statuses: readonly LiveStatus[],
+): boolean {
+  for (const widget of widgets) {
+    if (widget.lines.length === 0) {
+      continue;
+    }
+    const key = widget.key.toLowerCase();
+    if (key.includes("background") || key.includes("subagent") || key.includes("workflow")) {
+      return true;
+    }
+    if (widget.lines.some((line) => looksActiveBackgroundText(line))) {
+      return true;
+    }
+  }
+  for (const status of statuses) {
+    if (looksActiveBackgroundText(status.text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Extract cleaned non-empty plain-text lines from a string[] widget payload. */
 export function extractWidgetLines(content: unknown, maxLines = MAX_WIDGET_LINES): string[] {
   if (!Array.isArray(content)) {
@@ -223,6 +282,11 @@ export function installUiBridge(
                   entry.component = null;
                 }
                 originalDispose();
+                try {
+                  observers.onWidgetsChanged?.();
+                } catch {
+                  // Best-effort mirror; never interfere with widget teardown.
+                }
               };
             }
             observers.onWidgetsChanged?.();

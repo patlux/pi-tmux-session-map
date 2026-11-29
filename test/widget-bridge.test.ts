@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { extractWidgetLine, installUiBridge, installWidgetBridge, type LiveStatus } from "../src/domain/widget-bridge.ts";
+import { extractWidgetLine, hasActiveBackgroundActivity, installUiBridge, installWidgetBridge, type LiveStatus } from "../src/domain/widget-bridge.ts";
 
 test("extractWidgetLine strips ANSI codes and returns the first non-empty line", () => {
   assert.equal(extractWidgetLine(["", "\x1b[33mZiel: Chat-Parität\x1b[0m", "zweite Zeile"]), "Ziel: Chat-Parität");
@@ -111,5 +111,39 @@ test("installUiBridge mirrors component-factory widgets without double instantia
 
   ui.notify("\x1b[33m1 background subagent running\x1b[0m", "warning");
   assert.deepEqual(notices, [{ level: "warning", text: "1 background subagent running" }]);
-  assert.ok(widgetChanged >= 2);
+  assert.ok(widgetChanged >= 3);
+});
+
+test("hasActiveBackgroundActivity detects Antigravity tasks/statuses and ignores idle widgets", () => {
+  assert.equal(
+    hasActiveBackgroundActivity(
+      [{ key: "session-recap", lines: ["Aufgabe Stand?"] }],
+      [{ key: "precompact", text: "precompact: idle" }],
+    ),
+    false,
+  );
+  assert.equal(
+    hasActiveBackgroundActivity(
+      [
+        {
+          key: "antigravity-background",
+          lines: ["Antigravity · 1 background task", "⠋ task-4788 Merge profraw 9:54"],
+        },
+      ],
+      [],
+    ),
+    true,
+  );
+  assert.equal(
+    hasActiveBackgroundActivity([], [{ key: "antigravity-background", text: "agy ⏳ 1" }]),
+    true,
+  );
+  assert.equal(
+    hasActiveBackgroundActivity([], [{ key: "antigravity-background", text: "agy ⚙ on its own" }]),
+    true,
+  );
+  assert.equal(
+    hasActiveBackgroundActivity([{ key: "antigravity-background", lines: [] }], []),
+    false,
+  );
 });

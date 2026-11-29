@@ -9,7 +9,12 @@ import { createAsyncQueue } from "./domain/async-queue.ts";
 import { parseChatAction, sessionView } from "./domain/chat-bridge.ts";
 import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
 import { LivePublisher } from "./domain/live-publisher.ts";
-import { installUiBridge } from "./domain/widget-bridge.ts";
+import {
+  hasActiveBackgroundActivity,
+  installUiBridge,
+  type LiveStatus,
+  type LiveWidget,
+} from "./domain/widget-bridge.ts";
 import { prefilledEditorText, takeEditorPrefill } from "./domain/editor-prefill.ts";
 import { createThrottledErrorReporter } from "./domain/error-reporter.ts";
 import { publishSessionMapping } from "./domain/mapping-publisher.ts";
@@ -93,7 +98,19 @@ type ArtifactCache = {
   continueState: () => ContinueStatus | null;
   /** The extension dialog waiting for an answer, if any. */
   dialog: DialogStatus | null;
+  /** True while mirrored UI widgets/statuses indicate live background work. */
+  backgroundActive: boolean;
 };
+
+export function effectiveWorkState(state: WorkState, backgroundActive: boolean): WorkState {
+  if (
+    backgroundActive
+    && (state === "idle" || state === "done" || state === "cancelled" || state === "incomplete")
+  ) {
+    return "working";
+  }
+  return state;
+}
 
 export function shutdownCauseFor(reason: string, signal: string | null): ShutdownCause {
   switch (reason) {
@@ -514,10 +531,11 @@ async function applyEventAction(
       : shutdownCauseFor(action.shutdownReason, recordedTerminationSignal()),
   };
 
+  const writtenState = effectiveWorkState(transition.state, artifactCache.backgroundActive);
   const statusSignature = twsStatusSignature(
     info,
     session,
-    transition.state,
+    writtenState,
     transition.startedAtMs,
     transition.finishedAtMs,
     sessionId,
@@ -528,7 +546,7 @@ async function applyEventAction(
     return transition;
   }
 
-  await writeTwsStatus(info, session, transition.state, now, transition.startedAtMs, transition.finishedAtMs, sessionId, evidence, artifactCache.dialog);
+  await writeTwsStatus(info, session, writtenState, now, transition.startedAtMs, transition.finishedAtMs, sessionId, evidence, artifactCache.dialog);
   artifactCache.statusSignature = statusSignature;
   return transition;
 }
@@ -558,6 +576,19 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     restoreAckStatus: undefined,
     continueState: () => executor?.status() ?? null,
     dialog: null,
+    backgroundActive: false,
+  };
+  let latestStatuses: LiveStatus[] = [];
+  let sampleWidgetsRef: (() => LiveWidget[]) | null = null;
+  const syncBackgroundActivity = () => {
+    const widgets = sampleWidgetsRef ? sampleWidgetsRef() : [];
+    const nextBg = hasActiveBackgroundActivity(widgets, latestStatuses);
+    if (nextBg !== artifactCache.backgroundActive) {
+      artifactCache.backgroundActive = nextBg;
+      if (currentCtx) {
+        enqueue(currentCtx, { mapping: false, status: "refresh" }).catch(() => undefined);
+      }
+    }
   };
   // The context of the latest session_start; the dialog bridge outlives a
   // session replacement because Pi keeps the same ui object.
@@ -719,9 +750,12 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
         {
           onWidgetsChanged: () => {
             live.notifyWidgetsChanged();
+            syncBackgroundActivity();
           },
           onStatusesChanged: (statuses) => {
+            latestStatuses = statuses;
             live.setStatuses(statuses);
+            syncBackgroundActivity();
           },
           onNotice: (level, text) => {
             live.pushNotice(level, text);
@@ -729,7 +763,9 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
         },
       );
       if (uiBridge.installed) {
+        sampleWidgetsRef = uiBridge.sampleWidgets;
         live.setWidgetSampler(uiBridge.sampleWidgets, uiBridge.hasWidgets);
+        syncBackgroundActivity();
       }
     } catch (error) {
       errorReporter.report("pi-tmux-session-map: failed to bridge dialogs", error);
@@ -784,6 +820,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       if (!reconciliationActive) {
         return;
       }
+      syncBackgroundActivity();
       await enqueue(ctx, { mapping: true, status: "refresh", refreshPane: true });
       if (reconciliationActive) {
         scheduleReconciliation(ctx, reconcileIntervalMs);
