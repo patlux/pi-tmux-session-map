@@ -86,7 +86,21 @@ export type SessionView = {
   models: Array<{ id: string; name: string | null; context_window: number | null; reasoning: boolean; scoped: boolean }>;
 };
 
-const MAX_MODELS = 80;
+// Enough for a gateway's whole catalogue; TWS's picker searches the rest of the way.
+const MAX_MODELS = 400;
+
+/**
+ * The available model a `provider/id` reference names, as `/tws-model` takes
+ * it; the id may hold slashes. Exact match only: TWS sends what the session
+ * view listed, and a near miss must not pick another model.
+ */
+export function findModel<M extends ModelLike>(ref: string, available: readonly M[]): M | undefined {
+  const wanted = ref.trim();
+  if (wanted === "") {
+    return undefined;
+  }
+  return available.find((m) => m.provider !== undefined && m.id !== undefined && `${m.provider}/${m.id}` === wanted);
+}
 
 /** The session view TWS reads for its session info and model picker. */
 export function sessionView(input: {

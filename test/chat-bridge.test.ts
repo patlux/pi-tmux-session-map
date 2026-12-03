@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseChatAction, sessionView } from "../src/domain/chat-bridge.ts";
+import { findModel, parseChatAction, sessionView } from "../src/domain/chat-bridge.ts";
 
 test("parseChatAction takes one JSON object of the expected kind", () => {
   assert.deepEqual(
@@ -32,4 +32,17 @@ test("sessionView lists scoped models first and names the current one", () => {
   assert.equal(view.model, "anthropic/opus");
   assert.equal(view.context_window, 200000);
   assert.deepEqual(view.models.map((m) => [m.id, m.scoped]), [["openai/gpt", true], ["anthropic/opus", false]]);
+});
+
+test("findModel takes only an exact provider/id reference", () => {
+  const available = [
+    { provider: "homelab-llm", id: "codex/gpt-6.2-astra" },
+    { provider: "antigravity", id: "gemini-4-neon" },
+    { id: "no-provider" },
+  ];
+  assert.equal(findModel("homelab-llm/codex/gpt-6.2-astra", available), available[0]);
+  assert.equal(findModel(" antigravity/gemini-4-neon ", available), available[1]);
+  assert.equal(findModel("antigravity/gemini-4", available), undefined);
+  assert.equal(findModel("gemini-4-neon", available), undefined);
+  assert.equal(findModel("", available), undefined);
 });

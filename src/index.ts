@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { cleanupStaleSessionMappings, cleanupStaleTempFiles, cleanupSupersededStatusFiles, ensureDirectory, writeAtomic, writeAtomicExclusive } from "./domain/atomic-write.ts";
 import { createAsyncQueue } from "./domain/async-queue.ts";
-import { parseChatAction, sessionView } from "./domain/chat-bridge.ts";
+import { findModel, parseChatAction, sessionView } from "./domain/chat-bridge.ts";
 import { installDialogBridge, type DialogAnswer, type DialogStatus } from "./domain/dialog-bridge.ts";
 import { LivePublisher } from "./domain/live-publisher.ts";
 import {
@@ -714,6 +714,24 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       }
       await ctx.waitForIdle();
       await ctx.fork(action.entry, { position: action.at === true ? "at" : "before" });
+    },
+  });
+  // Pi's `/model <ref>` looks only among the scoped models when there are
+  // any and otherwise opens its selector in the terminal, which then takes
+  // every later prompt as its search. TWS switches through this command
+  // instead: any available model, and an error notice, never a selector.
+  pi.registerCommand("tws-model", {
+    description: "TWS: Modell wechseln (provider/id)",
+    handler: async (args, ctx) => {
+      const ref = args.trim();
+      const model = findModel(ref, ctx.modelRegistry?.getAvailable?.() ?? []);
+      if (!model) {
+        ctx.ui.notify(`tws-model: ${ref || "kein Modell"} ist nicht verfügbar`, "error");
+        return;
+      }
+      if (!(await pi.setModel(model))) {
+        ctx.ui.notify(`tws-model: ${model.provider} ist nicht angemeldet`, "error");
+      }
     },
   });
   pi.registerCommand("tws-label", {

@@ -145,7 +145,7 @@ At every `session_start` (also after `/reload`), the interactive pane owner writ
 
 ### Session view and chat commands for TWS
 
-The interactive pane owner also writes `~/.config/tws/pi-session/<same name as the status file>` (Zellij: `~/.config/tws-zellij/pi-session/`) at `session_start`, after every settled run and on model or thinking level changes: `{"schema": 1, "session_id": "…", "model": "anthropic/claude-opus-4-5", "thinking": "high", "context_tokens": 124000, "context_window": 200000, "models": [{"id": "openai/gpt-5.1", "name": "…", "context_window": 400000, "reasoning": true, "scoped": true}]}`. Scoped models (`/scoped-models`) come first, at most 80 models. TWS shows it as the session info and the model picker of its chat.
+The interactive pane owner also writes `~/.config/tws/pi-session/<same name as the status file>` (Zellij: `~/.config/tws-zellij/pi-session/`) at `session_start`, after every settled run and on model or thinking level changes: `{"schema": 1, "session_id": "…", "model": "anthropic/claude-opus-4-5", "thinking": "high", "context_tokens": 124000, "context_window": 200000, "models": [{"id": "openai/gpt-5.1", "name": "…", "context_window": 400000, "reasoning": true, "scoped": true}]}`. Scoped models (`/scoped-models`) come first, at most 400 models. TWS shows it as the session info and the model picker of its chat.
 
 Three commands let the TWS chat do what Pi's `/tree`, `/fork` and labels do. TWS types them into the editor while Pi is idle; each takes one JSON object on its line:
 
@@ -154,6 +154,8 @@ Three commands let the TWS chat do what Pi's `/tree`, `/fork` and labels do. TWS
 - `/tws-label {"kind":"label","entry":"<id>","label":"…"}` sets the label of `entry`; without `label` it clears it.
 
 A malformed argument only shows an error notification; nothing changes.
+
+`/tws-model <provider>/<id>` switches to that available model with `pi.setModel`. Pi's own `/model <ref>` looks only among the scoped models when there are any, and otherwise opens its selector in the terminal, which then takes every later message as its search; TWS's model picker sends this command instead. An unknown or unauthenticated model only shows an error notification.
 
 ## Caveats
 
