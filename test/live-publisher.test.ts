@@ -156,3 +156,71 @@ test("live payload keeps mirrored widgets, statuses and fresh notices across tur
   assert.equal(s.clears(), 1);
   await live.end();
 });
+
+test("skips streamedText and resultTail parsing until TWS actually watches and coalesces per flush", async () => {
+  let watched = false;
+  const writes: LivePayload[] = [];
+  const live = new LivePublisher(
+    {
+      watched: async () => watched,
+      write: async (p) => {
+        writes.push(p);
+      },
+      clear: async () => {},
+    },
+    () => "s-lazy",
+    400,
+    () => 10_000,
+  );
+  let msg1Reads = 0;
+  let msg2Reads = 0;
+  let tool1Reads = 0;
+  let tool2Reads = 0;
+  const msg1 = {
+    get content() {
+      msg1Reads += 1;
+      return [{ type: "text", text: "token-1" }];
+    },
+  };
+  const msg2 = {
+    get content() {
+      msg2Reads += 1;
+      return [{ type: "text", text: "token-1 token-2" }];
+    },
+  };
+  const partial1 = {
+    get content() {
+      tool1Reads += 1;
+      return [{ type: "text", text: "line 1\n" }];
+    },
+  };
+  const partial2 = {
+    get content() {
+      tool2Reads += 1;
+      return [{ type: "text", text: "line 1\nline 2\n" }];
+    },
+  };
+
+  live.message(msg1);
+  live.message(msg2);
+  live.tool("t1", "bash", partial1);
+  live.tool("t1", "bash", partial2);
+  await live.flush();
+  assert.equal(msg1Reads, 0);
+  assert.equal(msg2Reads, 0);
+  assert.equal(tool1Reads, 0);
+  assert.equal(tool2Reads, 0);
+  assert.equal(writes.length, 0);
+
+  // Once TWS starts watching, only the latest coalesced message and tool partial are parsed.
+  watched = true;
+  await live.flush();
+  assert.equal(msg1Reads, 0);
+  assert.equal(msg2Reads, 1);
+  assert.equal(tool1Reads, 0);
+  assert.equal(tool2Reads, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]?.text, "token-1 token-2");
+  assert.deepEqual(writes[0]?.tools, [{ id: "t1", name: "bash", tail: ["line 1", "line 2"] }]);
+  await live.end();
+});

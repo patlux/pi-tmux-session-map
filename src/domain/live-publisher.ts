@@ -102,10 +102,14 @@ export function streamedText(message: unknown): {
   thinking: boolean;
   thinkingText: string | null;
 } {
-  if (!isRecord(message) || !Array.isArray(message.content)) {
+  if (!isRecord(message)) {
     return { text: null, thinking: false, thinkingText: null };
   }
-  const blocks = toContentBlocks(message.content);
+  const content = message.content;
+  if (!Array.isArray(content)) {
+    return { text: null, thinking: false, thinkingText: null };
+  }
+  const blocks = toContentBlocks(content);
   const text = blocks
     .filter((b) => b.type === "text" && typeof b.text === "string")
     .map((b) => b.text ?? "")
@@ -167,7 +171,10 @@ export class LivePublisher {
   private text: string | null = null;
   private thinking = false;
   private thinkingText: string | null = null;
+  private pendingMessage: unknown = undefined;
+  private hasPendingMessage = false;
   private readonly tools = new Map<string, LiveTool>();
+  private readonly pendingTools = new Map<string, { id: string; name: string; partial: unknown }>();
   private steering: string[] = [];
   private followUp: string[] = [];
   private task: string | null = null;
@@ -195,15 +202,15 @@ export class LivePublisher {
   }
 
   message(message: unknown): void {
-    const streamed = streamedText(message);
-    this.text = streamed.text;
-    this.thinking = streamed.thinking;
-    this.thinkingText = streamed.thinkingText;
+    this.pendingMessage = message;
+    this.hasPendingMessage = true;
     this.schedule();
   }
 
   /** The message is persisted: the transcript has it now. */
   messageEnd(): void {
+    this.pendingMessage = undefined;
+    this.hasPendingMessage = false;
     this.text = null;
     this.thinking = false;
     this.thinkingText = null;
@@ -211,12 +218,14 @@ export class LivePublisher {
   }
 
   tool(id: string, name: string, partial: unknown): void {
-    this.tools.set(id, { id, name, tail: resultTail(partial) });
+    this.pendingTools.set(id, { id, name, partial });
     this.schedule();
   }
 
   toolEnd(id: string): void {
-    if (this.tools.delete(id)) {
+    const removedPending = this.pendingTools.delete(id);
+    const removedTool = this.tools.delete(id);
+    if (removedPending || removedTool) {
       this.schedule();
     }
   }
@@ -340,8 +349,10 @@ export class LivePublisher {
 
   private hasActiveTurnContent(): boolean {
     return (
-      this.text !== null
+      this.hasPendingMessage
+      || this.text !== null
       || this.thinking
+      || this.pendingTools.size > 0
       || this.tools.size > 0
       || this.steering.length > 0
       || this.followUp.length > 0
@@ -375,9 +386,12 @@ export class LivePublisher {
    * keep publishing if background widgets, status badges or fresh notices remain.
    */
   async turnEnd(): Promise<void> {
+    this.pendingMessage = undefined;
+    this.hasPendingMessage = false;
     this.text = null;
     this.thinking = false;
     this.thinkingText = null;
+    this.pendingTools.clear();
     this.tools.clear();
     this.steering = [];
     this.followUp = [];
@@ -397,9 +411,12 @@ export class LivePublisher {
 
   /** The session/run ended completely: stop timers and remove the sidecar. */
   async end(): Promise<void> {
+    this.pendingMessage = undefined;
+    this.hasPendingMessage = false;
     this.text = null;
     this.thinking = false;
     this.thinkingText = null;
+    this.pendingTools.clear();
     this.tools.clear();
     this.steering = [];
     this.followUp = [];
@@ -439,6 +456,20 @@ export class LivePublisher {
     try {
       if (!(await this.sink.watched())) {
         return;
+      }
+      if (this.hasPendingMessage) {
+        const streamed = streamedText(this.pendingMessage);
+        this.text = streamed.text;
+        this.thinking = streamed.thinking;
+        this.thinkingText = streamed.thinkingText;
+        this.pendingMessage = undefined;
+        this.hasPendingMessage = false;
+      }
+      if (this.pendingTools.size > 0) {
+        for (const [id, pending] of this.pendingTools) {
+          this.tools.set(id, { id: pending.id, name: pending.name, tail: resultTail(pending.partial) });
+        }
+        this.pendingTools.clear();
       }
       const widgets = this.widgetSampler ? this.widgetSampler() : [];
       const hasTurn = this.hasActiveTurnContent();
