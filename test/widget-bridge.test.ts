@@ -147,3 +147,31 @@ test("hasActiveBackgroundActivity detects Antigravity tasks/statuses and ignores
     false,
   );
 });
+
+test("hasActiveBackgroundActivity ignores passive recap, precompact and session-id mirrors", () => {
+  assert.equal(
+    hasActiveBackgroundActivity(
+      [{ key: "session-recap", lines: ["Aufgabe ok kannst du prüfen ob alles noch läuft"] }],
+      [],
+    ),
+    false,
+  );
+  assert.equal(
+    hasActiveBackgroundActivity(
+      [{ key: "session-recap", lines: ["Aufgabe fix running subagent ⏳"] }],
+      [
+        { key: "session-recap", text: "Rückblick läuft" },
+        { key: "precompact", text: "precompact: running" },
+        { key: "session-id", text: "session-working-1" },
+      ],
+    ),
+    false,
+  );
+  assert.equal(
+    hasActiveBackgroundActivity(
+      [{ key: "session-recap", lines: ["Aufgabe ok kannst du prüfen ob alles noch läuft"] }],
+      [{ key: "antigravity-background", text: "agy ⏳ 1" }],
+    ),
+    true,
+  );
+});

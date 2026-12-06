@@ -104,10 +104,26 @@ function looksActiveBackgroundText(text: string): boolean {
   return false;
 }
 
+const PASSIVE_BACKGROUND_KEY_PARTS = ["recap", "precompact", "session-id"] as const;
+
+function isPassiveBackgroundKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  for (const part of PASSIVE_BACKGROUND_KEY_PARTS) {
+    if (lower.includes(part)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * True when mirrored widgets or status badges indicate ongoing background work
  * (e.g. Antigravity autonomous turns, background tasks, subagents, workflows)
  * while Pi's interactive turn is idle/done.
+ *
+ * Passive summary/housekeeping mirrors (such as `session-recap`, which displays
+ * arbitrary user prompt text, `precompact`, and `session-id`) are excluded so
+ * prompt words or silent context housekeeping cannot falsely force `working`.
  */
 export function hasActiveBackgroundActivity(
   widgets: readonly LiveWidget[],
@@ -118,6 +134,9 @@ export function hasActiveBackgroundActivity(
       continue;
     }
     const key = widget.key.toLowerCase();
+    if (isPassiveBackgroundKey(key)) {
+      continue;
+    }
     if (key.includes("background") || key.includes("subagent") || key.includes("workflow")) {
       return true;
     }
@@ -126,6 +145,9 @@ export function hasActiveBackgroundActivity(
     }
   }
   for (const status of statuses) {
+    if (isPassiveBackgroundKey(status.key)) {
+      continue;
+    }
     if (looksActiveBackgroundText(status.text)) {
       return true;
     }
