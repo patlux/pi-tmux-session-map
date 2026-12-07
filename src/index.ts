@@ -27,7 +27,93 @@ import { ContinuationExecutor } from "./continuation-executor.ts";
 import { createSignalEvidenceListener, recordedTerminationSignal } from "./domain/signal-evidence.ts";
 import { buildTwsStatusPayload, serializeStatusPayload, type ContinueStatus, type PaneInfo, type RecoveryEvidence, type RunAnchor, type SessionInfo, type ShutdownCause } from "./domain/status.ts";
 
+interface BunSpawnResult {
+  readonly stdout: ReadableStream<Uint8Array> | null;
+  readonly exited: Promise<number>;
+  kill: () => void;
+}
+
+interface BunRuntime {
+  spawn?: (
+    cmd: readonly string[],
+    options: { stdin: "ignore"; stdout: "pipe"; stderr: "ignore" },
+  ) => BunSpawnResult;
+  gc?: (force?: boolean) => void;
+}
+
+function getBunRuntime(): BunRuntime | undefined {
+  const candidate: unknown = Reflect.get(globalThis, "Bun");
+  if (candidate === null || typeof candidate !== "object") {
+    return undefined;
+  }
+  const spawn: unknown = Reflect.get(candidate, "spawn");
+  const gc: unknown = Reflect.get(candidate, "gc");
+  return {
+    spawn: typeof spawn === "function" ? spawn.bind(candidate) : undefined,
+    gc: typeof gc === "function" ? gc.bind(candidate) : undefined,
+  };
+}
+
+function execFileWithBun(
+  spawnFn: NonNullable<BunRuntime["spawn"]>,
+  file: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<{ stdout: string }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let proc: BunSpawnResult;
+    try {
+      proc = spawnFn([file, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
+        proc.kill();
+      } catch {
+        // Process already exited.
+      }
+      reject(new Error(`Command timed out after ${timeoutMs}ms: ${file}`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    const stdoutPromise = proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
+    Promise.all([proc.exited, stdoutPromise]).then(
+      ([exitCode, stdout]) => {
+        clearTimeout(timer);
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (exitCode !== 0) {
+          reject(new Error(`Command failed with exit code ${exitCode}: ${file}`));
+          return;
+        }
+        resolve({ stdout });
+      },
+      (error) => {
+        clearTimeout(timer);
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(error);
+      },
+    );
+  });
+}
+
 function execFileAsync(file: string, args: readonly string[], timeoutMs = muxTimeoutMs): Promise<{ stdout: string }> {
+  const bunSpawn = getBunRuntime()?.spawn;
+  if (bunSpawn) {
+    return execFileWithBun(bunSpawn, file, args, timeoutMs);
+  }
   return new Promise((resolve, reject) => {
     execFile(file, args, { timeout: timeoutMs }, (error, stdout) => {
       if (error) {
@@ -840,6 +926,19 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       }
       syncBackgroundActivity();
       await enqueue(ctx, { mapping: true, status: "refresh", refreshPane: true });
+      if (
+        runtimeState.lastState !== "working"
+        && runtimeState.lastState !== "retrying"
+        && !artifactCache.backgroundActive
+      ) {
+        // Reclaim subprocess pipe buffers immediately on idle panes so periodic
+        // reconciliation does not dirty MADV_FREE pages over hours of idle time.
+        const gc = getBunRuntime()?.gc;
+        if (gc) {
+          gc(true);
+          gc(true);
+        }
+      }
       if (reconciliationActive) {
         scheduleReconciliation(ctx, reconcileIntervalMs);
       }
