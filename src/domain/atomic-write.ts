@@ -174,10 +174,30 @@ export async function cleanupSupersededSessionMappings(
   return { scanned, removed };
 }
 
+export type StaleMappingCleanupOptions = {
+  liveTmuxServerPid?: string | null;
+  isServerAlive?: (pid: string) => boolean;
+  paneIdAliasMaxAgeMs?: number;
+};
+
+function defaultIsServerAlive(pidText: string): boolean {
+  if (!/^[1-9][0-9]*$/.test(pidText)) {
+    return true;
+  }
+  const pid = Number.parseInt(pidText, 10);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return !(typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH");
+  }
+}
+
 export async function cleanupStaleSessionMappings(
   dir: string,
   maxAgeMs: number,
   nowMs = Date.now(),
+  options: StaleMappingCleanupOptions = {},
 ): Promise<CleanupResult> {
   if (maxAgeMs <= 0) {
     return { scanned: 0, removed: 0 };
@@ -190,6 +210,10 @@ export async function cleanupStaleSessionMappings(
     return { scanned: 0, removed: 0 };
   }
 
+  const liveServerPid = options.liveTmuxServerPid ?? null;
+  const isServerAlive = options.isServerAlive ?? defaultIsServerAlive;
+  const paneIdAliasMaxAgeMs = options.paneIdAliasMaxAgeMs ?? 60 * 60 * 1000;
+
   let scanned = 0;
   let removed = 0;
   for (const entry of entries) {
@@ -200,11 +224,46 @@ export async function cleanupStaleSessionMappings(
     const path = join(dir, entry);
     try {
       const info = await stat(path);
-      if (nowMs - info.mtimeMs <= maxAgeMs) {
+      const ageMs = nowMs - info.mtimeMs;
+      const isPaneIdAlias = entry.startsWith("pane-id-");
+      if (ageMs <= maxAgeMs && !(isPaneIdAlias && liveServerPid !== null && ageMs > paneIdAliasMaxAgeMs)) {
         continue;
       }
 
-      const sessionFile = mappedSessionFile(await readFile(path, "utf8")) ?? "";
+      const content = await readFile(path, "utf8");
+      const mappedIdentity = mappedPaneIdentity(content);
+      // `pane-id-*` aliases only track live renumbering within one tmux server
+      // incarnation; once that server PID is gone they can never match again.
+      if (
+        isPaneIdAlias
+        && mappedIdentity !== undefined
+        && liveServerPid !== null
+        && mappedIdentity.tmuxServerPid !== liveServerPid
+        && !isServerAlive(mappedIdentity.tmuxServerPid)
+      ) {
+        await rm(path, { force: true });
+        removed += 1;
+        continue;
+      }
+
+      if (ageMs <= maxAgeMs) {
+        continue;
+      }
+
+      // Old schema-3 mappings belonging to a dead tmux server can be pruned
+      // even when the archived JSONL file still exists on disk.
+      if (
+        mappedIdentity !== undefined
+        && liveServerPid !== null
+        && mappedIdentity.tmuxServerPid !== liveServerPid
+        && !isServerAlive(mappedIdentity.tmuxServerPid)
+      ) {
+        await rm(path, { force: true });
+        removed += 1;
+        continue;
+      }
+
+      const sessionFile = mappedSessionFile(content) ?? "";
       if (sessionFile !== "") {
         try {
           await stat(sessionFile);

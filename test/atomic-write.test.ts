@@ -148,6 +148,51 @@ test("cleanupStaleSessionMappings removes only old mappings with missing target 
   });
 });
 
+test("cleanupStaleSessionMappings prunes dead-server aliases and >30d dead-server mappings even when JSONL still exists", async () => {
+  await withTempDir(async (dir) => {
+    const liveTarget = join(dir, "archived-session.jsonl");
+    await writeFile(liveTarget, "session");
+    const deadAliasOld = join(dir, "pane-id-_1-dead.session");
+    const deadAliasFresh = join(dir, "pane-id-_2-fresh.session");
+    const liveAliasOld = join(dir, "pane-id-_3-live.session");
+    const deadKeyOld = join(dir, "work_1.0-dead.session");
+    const liveKeyOld = join(dir, "work_2.0-live.session");
+
+    const makeMapping = (paneKey: string, paneId: string, tmuxServerPid: string) =>
+      `${JSON.stringify({ schema: 3, paneKey, paneId, tmuxServerPid, sessionFile: liveTarget, sessionId: "id", cwd: dir, sessionName: null, updatedAtMs: 1 })}\n`;
+
+    await writeFile(deadAliasOld, makeMapping("old:1.0", "%1", "11111"));
+    await writeFile(deadAliasFresh, makeMapping("old:2.0", "%2", "11111"));
+    await writeFile(liveAliasOld, makeMapping("cur:1.0", "%3", "22222"));
+    await writeFile(deadKeyOld, makeMapping("old:1.0", "%1", "11111"));
+    await writeFile(liveKeyOld, makeMapping("cur:2.0", "%4", "22222"));
+
+    const nowMs = 40 * 24 * 60 * 60 * 1000;
+    const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000);
+    const fiveMinAgo = new Date(nowMs - 5 * 60 * 1000);
+    const thirtyFiveDaysAgo = new Date(nowMs - 35 * 24 * 60 * 60 * 1000);
+    await utimes(deadAliasOld, twoHoursAgo, twoHoursAgo);
+    await utimes(deadAliasFresh, fiveMinAgo, fiveMinAgo);
+    await utimes(liveAliasOld, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+    await utimes(deadKeyOld, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+    await utimes(liveKeyOld, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+
+    const result = await cleanupStaleSessionMappings(dir, 30 * 24 * 60 * 60 * 1000, nowMs, {
+      liveTmuxServerPid: "22222",
+      isServerAlive: (pid) => pid === "22222",
+      paneIdAliasMaxAgeMs: 60 * 60 * 1000,
+    });
+
+    assert.equal(result.removed, 2);
+    assert.deepEqual((await readdir(dir)).sort(), [
+      "archived-session.jsonl",
+      "pane-id-_2-fresh.session",
+      "pane-id-_3-live.session",
+      "work_2.0-live.session",
+    ]);
+  });
+});
+
 test("ensureDirectory creates nested private directory", async () => {
   await withTempDir(async (dir) => {
     const nested = join(dir, "a", "b");

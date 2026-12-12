@@ -442,7 +442,7 @@ async function writeTwsStatus(
   await touchTwsTrigger(triggerFile(info));
 }
 
-async function cleanupStaleFiles(): Promise<void> {
+async function cleanupStaleFiles(liveTmuxServerPid: string | null): Promise<void> {
   await ensureDirectory(stateDir);
   // One process per time window, including when TWS restores many panes at
   // once. Expired claims are swept with the other temporary files below.
@@ -459,7 +459,7 @@ async function cleanupStaleFiles(): Promise<void> {
   await cleanupStaleTempFiles(stateDir, cleanupMaxAgeMs);
   await cleanupStaleTempFiles(twsStatusDir, cleanupMaxAgeMs);
   await cleanupStaleTempFiles(zellijStatusDir, cleanupMaxAgeMs);
-  await cleanupStaleSessionMappings(stateDir, 30 * cleanupMaxAgeMs);
+  await cleanupStaleSessionMappings(stateDir, 30 * cleanupMaxAgeMs, Date.now(), { liveTmuxServerPid });
 }
 
 /** The answer directory next to the pane's status directory. */
@@ -680,6 +680,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   // session replacement because Pi keeps the same ui object.
   let currentCtx: ExtensionContext | undefined;
   let ownsPaneNow = false;
+  const readPaneInfo = (): PaneInfo | undefined => artifactCache.paneInfo;
   const livePath = () => {
     const info = artifactCache.paneInfo;
     return info ? join(liveDirectory(info), statusFileName(info.paneKey)) : null;
@@ -1023,11 +1024,13 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     void queue.enqueue(publishCommands);
     void queue.enqueue(() => publishSession(ctx));
     await prefill;
-    if (ownsPane && event.reason === "startup" && artifactCache.paneInfo) {
+    const livePane = readPaneInfo();
+    if (ownsPane && event.reason === "startup" && livePane) {
+      const liveServerPid = livePane.tmuxServerPid;
       // Maintenance must not delay startup, restore acknowledgement or the
       // sidecar queue while many panes are opening or receiving input.
       setTimeout(() => {
-        cleanupStaleFiles().catch((error: unknown) => {
+        cleanupStaleFiles(liveServerPid).catch((error: unknown) => {
           errorReporter.report("pi-tmux-session-map: failed to clean up stale sidecars", error);
         });
       }, cleanupDelayMs).unref();
@@ -1056,9 +1059,15 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       live.message(event.message);
     }
   });
-  pi.on("message_end", (event) => {
+  pi.on("message_end", (event, ctx) => {
     if (!ownsPaneNow) {
       return undefined;
+    }
+    if (artifactCache.mappingSignature === null) {
+      // A brand-new session persists its JSONL only after agent_start, so its
+      // initial session_start/agent_start publish skips. Publish as soon as the
+      // first message lands instead of waiting for the reconciliation interval.
+      enqueue(ctx, { mapping: true, status: null }).catch(() => undefined);
     }
     if (event.message.role === "assistant") {
       live.messageEnd();
@@ -1081,6 +1090,9 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   pi.on("turn_end", (_event, ctx) => {
     if (!ownsPaneNow) {
       return;
+    }
+    if (artifactCache.mappingSignature === null) {
+      enqueue(ctx, { mapping: true, status: null }).catch(() => undefined);
     }
     if (!ctx.hasPendingMessages()) {
       live.clearQueue();
@@ -1118,6 +1130,16 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   pi.on("agent_end", async (event, ctx) => {
     pendingFinalState = finalWorkStateForMessages(event.messages);
     await live.turnEnd();
+    // When SIGHUP/SIGTERM or a dead-terminal EIO already started process
+    // teardown, Pi's dispose() aborts the active run and emits agent_end before
+    // session_shutdown. Persist shutdown/signal right away (preserving
+    // run_anchor) so a slow session_shutdown hook or 5s terminal-lost timeout
+    // can never leave a stale working/cancelled status behind; if the turn had
+    // actually finished, the JSONL tail still records stopReason "stop".
+    if (recordedTerminationSignal() !== null) {
+      await enqueue(ctx, { mapping: false, status: "shutdown", shutdownReason: "quit" });
+      return;
+    }
     await enqueue(ctx, {
       mapping: true,
       refreshPane: true,
@@ -1128,6 +1150,9 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
     });
   });
   pi.on("agent_settled", async (_event, ctx) => {
+    if (recordedTerminationSignal() !== null) {
+      return;
+    }
     executor?.agentSettled(pendingFinalState);
     await enqueue(ctx, { mapping: true, status: pendingFinalState });
     void queue.enqueue(() => publishSession(ctx));
@@ -1141,7 +1166,6 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   }
   pi.on("session_shutdown", async (event, ctx) => {
     stopReconciliation();
-    await live.end();
     executor?.shutdown();
     if (event.reason !== "quit") {
       // A replacement instance installs its own listener; a quit keeps it so a
@@ -1149,6 +1173,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
       signalEvidence.uninstall();
     }
     await enqueue(ctx, { mapping: false, status: "shutdown", shutdownReason: event.reason });
+    await live.end();
     artifactCache.paneInfo = undefined;
     artifactCache.paneInfoResolved = false;
     artifactCache.mappingSignature = null;
