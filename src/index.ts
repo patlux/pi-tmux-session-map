@@ -541,6 +541,7 @@ async function applyEventAction(
   action: EventAction,
   runtimeState: RuntimeState,
   artifactCache: ArtifactCache,
+  errorReporter: ReturnType<typeof createThrottledErrorReporter>,
 ): Promise<RuntimeState> {
   if (!ownsInteractivePane(paneOwnershipEvidence(ctx.mode, process.stdin.isTTY))) {
     return runtimeState;
@@ -581,7 +582,17 @@ async function applyEventAction(
   const mappingSignature = sessionMappingSignature(info, session, sessionId);
   if (mappingSessionFile !== null && mappingSignature !== null && mappingSignature !== artifactCache.mappingSignature) {
     const published = await writeSessionMapping(info, session, sessionId);
+    const firstMapping = artifactCache.mappingSignature === null;
     artifactCache.mappingSignature = published ? mappingSignature : null;
+    // New sessions and keyboard wakes do not necessarily change the tmux topology.
+    // The startup wrapper already schedules one save for all restored live Pis.
+    const autosave = process.env.PI_TMUX_SESSION_MAP_AUTOSAVE;
+    if (published && firstMapping && info.backend === "tmux" && process.env.TMUX
+        && !(action.restoreReason === "startup" && artifactCache.restoreAckStatus) && autosave?.startsWith("/")) {
+      execFile(autosave, ["--pi-change"], { timeout: 5000 }, (error) => {
+        if (error) errorReporter.report("pi-tmux-session-map: cannot request autosave", error);
+      });
+    }
   }
 
   if (action.status === null) {
@@ -882,7 +893,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
   const enqueue = async (ctx: ExtensionContext, action: EventAction) => {
     await queue.enqueue(async () => {
       try {
-        runtimeState = await applyEventAction(ctx, action, runtimeState, artifactCache);
+        runtimeState = await applyEventAction(ctx, action, runtimeState, artifactCache, errorReporter);
       } catch (error) {
         errorReporter.report("pi-tmux-session-map: failed to update sidecars", error);
       }

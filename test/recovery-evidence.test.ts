@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -147,6 +147,10 @@ test("dead-terminal EIO records signal cause and prevents dispose-abort from wri
 test("a brand-new session publishes its mapping immediately on first message_end", async () => {
   resetRecordedTerminationSignal();
   const session = harness.session("brand-new");
+  const log = join(harness.root, "save-events");
+  const trigger = join(harness.root, "request-save");
+  writeFileSync(trigger, `#!/bin/sh\necho "$*" >> "${log}"\n`, { mode: 0o700 });
+  process.env.PI_TMUX_SESSION_MAP_AUTOSAVE = trigger;
   // Simulate Pi before first message: the JSONL file does not exist yet at session_start/agent_start.
   rmSync(session.file, { force: true });
   const stateDir = join(harness.root, "state");
@@ -181,7 +185,12 @@ test("a brand-new session publishes its mapping immediately on first message_end
       ? readdirSync(stateDir).filter((name) => name.endsWith(".session"))
       : [];
     assert.equal(afterFiles.length, 2, "both pane-key and pane-id mappings should publish immediately");
+    await handlers.agent_start!({}, session.ctx);
+    while (!existsSync(log) && Date.now() < deadline) await sleep(20);
+    assert.equal(existsSync(log), true, "request a save after first successful publication");
+    assert.equal(readFileSync(log, "utf8"), "--pi-change\n");
   } finally {
+    delete process.env.PI_TMUX_SESSION_MAP_AUTOSAVE;
     await handlers.session_shutdown!({ reason: "quit" }, session.ctx);
   }
 });
