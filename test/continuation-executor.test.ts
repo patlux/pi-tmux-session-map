@@ -159,6 +159,9 @@ test("the continuation message states the stop, the elapsed time and the open to
   assert.match(text, /Prüfe zuerst den tatsächlichen Stand/);
   assert.match(text, /ist unbekannt/);
   assert.match(text, /continuationId=cid-1$/);
+  const uncertain = continuationMessage({ ...plan, toolCalls: [], uncertainToolCalls: plan.toolCalls }, Date.now(), "x");
+  assert.match(uncertain, /Wirkung unklar: .*drill_block/);
+  assert.doesNotMatch(uncertain, /Ohne Ergebnis|kein Werkzeugaufruf/);
   assert.match(continuationMessage({ ...plan, toolCalls: [] }, plan.interruptedAtMs! + 30_000, "x"), /kein Werkzeugaufruf offen.*\n?/);
 });
 

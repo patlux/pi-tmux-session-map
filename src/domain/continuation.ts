@@ -32,6 +32,7 @@ export type ContinuePlan = {
   interruptedAtMs: number | null;
   cause: "signal" | "hard" | null;
   toolCalls: { id: string; name: string }[];
+  uncertainToolCalls?: { id: string; name: string }[];
   ledgerDir: string;
   readyPath: string;
   configPath: string;
@@ -365,13 +366,18 @@ function dateGerman(ms: number): string {
 export function continuationMessage(plan: ContinuePlan, nowMs: number, continuationId: string): string {
   const stopped = plan.interruptedAtMs ?? nowMs;
   const how = plan.cause === "hard" ? "abrupt beendet (Absturz oder Stromausfall)" : "beendet (Terminal geschlossen, tmux beendet oder Neustart)";
-  const tools = plan.toolCalls.length > 0
-    ? `Ohne Ergebnis unterbrochen: ${plan.toolCalls.map((call) => `\`${call.name}\` (${call.id})`).join(", ")}.`
-    : "Es war kein Werkzeugaufruf offen.";
+  const describe = (calls: ContinuePlan["toolCalls"]) =>
+    calls.map((call) => `\`${call.name}\` (${call.id})`).join(", ");
+  const tools: string[] = [];
+  if (plan.toolCalls.length) tools.push(`Ohne Ergebnis unterbrochen: ${describe(plan.toolCalls)}.`);
+  if (plan.uncertainToolCalls?.length) {
+    tools.push(`Ergebnis vorhanden, tatsächliche Wirkung unklar: ${describe(plan.uncertainToolCalls)}.`);
+  }
+  if (!tools.length) tools.push("Es war kein Werkzeugaufruf offen.");
   return [
     `[tmux-recovery] Diese Session lief, als sie am ${dateGerman(stopped)} ${how} wurde, vor ${elapsedGerman(nowMs - stopped)}.`,
     "Pi wurde mit genau dieser Session wiederhergestellt.",
-    tools,
+    ...tools,
     "Prüfe zuerst den tatsächlichen Stand (Dateien, Git, Prozesse, Remote-Effekte), bevor du eine Aktion wiederholst, die schon gelaufen sein kann.",
     "Ob Hintergrundprozesse, Subagents oder Remote-Jobs von vorher noch laufen und was sie getan haben, ist unbekannt: prüfe das, bevor du sie neu startest.",
     "Setze danach die ursprüngliche Aufgabe fort.",
