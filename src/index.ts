@@ -1,3 +1,4 @@
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import { open, readFile, stat, unlink, utimes, writeFile } from "node:fs/promises";
@@ -759,6 +760,7 @@ export default function tmuxSessionMap(pi: ExtensionAPI) {
         sessionId: ctx.sessionManager.getSessionId(),
         model: ctx.model,
         thinking: pi.getThinkingLevel?.(),
+        levels: ctx.model?.reasoning ? getSupportedThinkingLevels(ctx.model) : null,
         usage: ctx.getContextUsage?.(),
         // Pi 1.5 and newer; older Pi offers every available model.
         scoped: (ctx as { scopedModels?: readonly { model: { provider?: string; id?: string } }[] }).scopedModels ?? [],

@@ -74,14 +74,7 @@ export function parseChatAction(args: string, kind: ChatAction["kind"]): ChatAct
   }
 }
 
-type ModelLike = {
-  provider?: string;
-  id?: string;
-  name?: string;
-  contextWindow?: number;
-  reasoning?: boolean;
-  thinkingLevelMap?: Readonly<Partial<Record<string, string | null>>>;
-};
+type ModelLike = { provider?: string; id?: string; name?: string; contextWindow?: number; reasoning?: boolean };
 
 export type SessionView = {
   schema: 1;
@@ -89,7 +82,7 @@ export type SessionView = {
   model: string | null;
   thinking: string | null;
   /** The thinking levels the current model takes; null when it does not reason. */
-  levels: string[] | null;
+  levels: readonly string[] | null;
   context_tokens: number | null;
   context_window: number | null;
   models: Array<{ id: string; name: string | null; context_window: number | null; reasoning: boolean; scoped: boolean }>;
@@ -111,28 +104,12 @@ export function findModel<M extends ModelLike>(ref: string, available: readonly 
   return available.find((m) => m.provider !== undefined && m.id !== undefined && `${m.provider}/${m.id}` === wanted);
 }
 
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/**
- * The levels Pi accepts for a model, by the rule of its own
- * `getSupportedThinkingLevels`, which extensions cannot reach: null in the
- * model's map rules a level out, and xhigh and max need an entry.
- */
-function thinkingLevels(model: ModelLike | undefined): string[] | null {
-  if (model?.reasoning !== true) {
-    return null;
-  }
-  return THINKING_LEVELS.filter((level) => {
-    const mapped = model.thinkingLevelMap?.[level];
-    return level === "xhigh" || level === "max" ? typeof mapped === "string" : mapped !== null;
-  });
-}
-
 /** The session view TWS reads for its session info and model picker. */
 export function sessionView(input: {
   sessionId: string;
   model: ModelLike | undefined;
   thinking: string | undefined;
+  levels: readonly string[] | null;
   usage: { tokens: number | null; contextWindow: number } | undefined;
   scoped: readonly { model: ModelLike }[];
   available: readonly ModelLike[];
@@ -161,7 +138,7 @@ export function sessionView(input: {
     session_id: input.sessionId,
     model: input.model ? key(input.model) : null,
     thinking: input.thinking ?? null,
-    levels: thinkingLevels(input.model),
+    levels: input.levels,
     context_tokens: input.usage?.tokens ?? null,
     context_window: input.usage?.contextWindow ?? null,
     models,

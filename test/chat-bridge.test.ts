@@ -21,6 +21,7 @@ test("sessionView lists scoped models first and names the current one", () => {
     sessionId: "s1",
     model: { provider: "anthropic", id: "opus" },
     thinking: "high",
+    levels: ["low", "high"],
     usage: { tokens: 1200, contextWindow: 200000 },
     scoped: [{ model: { provider: "openai", id: "gpt", reasoning: true } }],
     available: [
@@ -31,26 +32,8 @@ test("sessionView lists scoped models first and names the current one", () => {
   });
   assert.equal(view.model, "anthropic/opus");
   assert.equal(view.context_window, 200000);
+  assert.deepEqual(view.levels, ["low", "high"]);
   assert.deepEqual(view.models.map((m) => [m.id, m.scoped]), [["openai/gpt", true], ["anthropic/opus", false]]);
-});
-
-test("sessionView names the thinking levels the current model takes", () => {
-  const levels = (model: Parameters<typeof sessionView>[0]["model"]) =>
-    sessionView({ sessionId: "s1", model, thinking: "high", usage: undefined, scoped: [], available: [] }).levels;
-  const opus = { provider: "anthropic", id: "opus", reasoning: true };
-  // null rules a level out; xhigh and max need an entry of their own.
-  assert.deepEqual(
-    levels({
-      ...opus,
-      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
-    }),
-    ["low", "medium", "high", "xhigh", "max"],
-  );
-  assert.deepEqual(levels({ ...opus, thinkingLevelMap: { xhigh: "high", max: null } }), ["off", "minimal", "low", "medium", "high", "xhigh"]);
-  assert.deepEqual(levels(opus), ["off", "minimal", "low", "medium", "high"]);
-  // Nothing to choose without reasoning or without a model.
-  assert.equal(levels({ provider: "llama.cpp", id: "qwen", reasoning: false }), null);
-  assert.equal(levels(undefined), null);
 });
 
 test("findModel takes only an exact provider/id reference", () => {
