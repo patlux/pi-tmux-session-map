@@ -145,7 +145,7 @@ At every `session_start` (also after `/reload`), the interactive pane owner writ
 
 ### Session view and chat commands for TWS
 
-The interactive pane owner also writes `~/.config/tws/pi-session/<same name as the status file>` (Zellij: `~/.config/tws-zellij/pi-session/`) at `session_start`, after every settled run and on model or thinking level changes: `{"schema": 1, "session_id": "…", "model": "anthropic/claude-opus-4-5", "thinking": "high", "context_tokens": 124000, "context_window": 200000, "models": [{"id": "openai/gpt-5.1", "name": "…", "context_window": 400000, "reasoning": true, "scoped": true}]}`. Scoped models (`/scoped-models`) come first, at most 400 models. TWS shows it as the session info and the model picker of its chat.
+The interactive pane owner also writes `~/.config/tws/pi-session/<same name as the status file>` (Zellij: `~/.config/tws-zellij/pi-session/`) at `session_start`, after every settled run and on model or thinking level changes: `{"schema": 1, "session_id": "…", "model": "anthropic/claude-opus-4-5", "thinking": "high", "levels": ["low", "medium", "high", "xhigh", "max"], "context_tokens": 124000, "context_window": 200000, "models": [{"id": "openai/gpt-5.1", "name": "…", "context_window": 400000, "reasoning": true, "scoped": true}]}`. Scoped models (`/scoped-models`) come first, at most 400 models. `levels` are the thinking levels the current model takes, `null` when it does not reason. TWS shows it as the session info and the model picker of its chat.
 
 Three commands let the TWS chat do what Pi's `/tree`, `/fork` and labels do. TWS types them into the editor while Pi is idle; each takes one JSON object on its line:
 
